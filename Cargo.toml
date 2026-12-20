@@ -1,0 +1,33 @@
+[package]
+name = "clear-app-data"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "A native Windows tool for reviewing and clearing application data"
+repository = "https://github.com/quymixu/clear-app-data"
+
+[dependencies]
+base64 = "0.22"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-gencat"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting", "parsing", "local-offset"] }
+winreg = "0.56"
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
+    "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_LibraryLoader",
+    "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Threading",
+    "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
