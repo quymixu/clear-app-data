@@ -12,7 +12,7 @@ base64 = "0.22"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-gencat"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
+sha2 = "0.11"
 time = { version = "0.3", features = ["formatting", "parsing", "local-offset"] }
 winreg = "0.56"
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
