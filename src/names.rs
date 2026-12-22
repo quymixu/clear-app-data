@@ -19,12 +19,21 @@ pub fn generic(key: &str) -> bool {
     listed(GENERIC, key)
 }
 pub fn normalize(raw: &str) -> String {
+    const ARCH: &[&str] = &["x64", "x86", "amd64", "arm64", "win64", "win32"];
     static BRACKETS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\([^)]*\)|\[[^\]]*\]").unwrap());
     static BITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:64|32)[\s-]?bit\b").unwrap());
     static VERSION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bv?\d+(?:\.\d+)+[a-z0-9]*\b").unwrap());
     static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\p{L}\p{Nd}]+").unwrap());
+    if raw.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        let word = raw.to_ascii_lowercase();
+        return if ARCH.contains(&word.as_str()) || matches!(word.as_str(), "32bit" | "64bit") {
+            String::new()
+        } else {
+            word
+        };
+    }
     let lc: String = raw
         .chars()
         .map(|c| {
@@ -44,17 +53,26 @@ pub fn normalize(raw: &str) -> String {
     let c = VERSION.replace_all(&b, " ").replace(['™', '®', '©'], "");
     WORDS
         .split(&c)
-        .filter(|w| {
-            !matches!(
-                *w,
-                "" | "x64" | "x86" | "amd64" | "arm64" | "win64" | "win32"
-            )
-        })
+        .filter(|w| !w.is_empty() && !ARCH.contains(w))
         .collect::<Vec<_>>()
         .join(" ")
 }
 pub fn compact(raw: &str) -> String {
-    normalize(raw).replace(' ', "")
+    let mut key = normalize(raw);
+    key.retain(|c| c != ' ');
+    key
+}
+pub(crate) fn alphanumeric(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+pub(crate) fn data_suffix(key: &str, id: &str) -> bool {
+    matches!(
+        key.strip_prefix(id),
+        Some("data" | "userdata" | "settings" | "config" | "cache" | "profiles" | "crashdumps")
+    )
 }
 pub fn publisher_keys(s: &str) -> Vec<String> {
     let normalized = normalize(s);
@@ -81,7 +99,7 @@ enum Source {
     Family,
 }
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum Reason {
     Contains,
@@ -95,14 +113,28 @@ pub enum Reason {
     Config,
     Executable,
     Install,
+    Product,
+    ProfileLog,
+    SharedFolder,
+    Package,
+    AppProfile,
+    Workspace,
+    ExternalName,
 }
 impl Reason {
     pub fn strength(self) -> u8 {
         match self {
-            Self::Contains | Self::Family => 1,
-            Self::Prefix | Self::Reversed | Self::Vendor | Self::Exe => 2,
+            Self::Contains | Self::Family | Self::ExternalName => 1,
+            Self::Prefix
+            | Self::Reversed
+            | Self::Vendor
+            | Self::Exe
+            | Self::Product
+            | Self::ProfileLog
+            | Self::Workspace
+            | Self::SharedFolder => 2,
             Self::Exact | Self::ByVendor => 3,
-            Self::Config | Self::Executable | Self::Install => 4,
+            Self::Config | Self::Executable | Self::Install | Self::Package | Self::AppProfile => 4,
         }
     }
     pub fn exact(self) -> bool {
@@ -126,10 +158,8 @@ impl Names {
         let name = normalize(&app.name);
         add(name.replace(' ', ""), Source::Name);
         for publisher in &publishers {
-            let mut prefix = String::new();
             for (i, _) in name.match_indices(' ') {
-                prefix.clear();
-                prefix.push_str(&name[..i].replace(' ', ""));
+                let prefix = name[..i].replace(' ', "");
                 if &prefix == publisher {
                     add(name[i + 1..].replace(' ', ""), Source::Name);
                     break;
@@ -140,11 +170,16 @@ impl Names {
             }
         }
         let install = normalize(
-            app.install
-                .file_name()
-                .and_then(|n| n.to_str())
+            app.package_name()
+                .or_else(|| app.install.file_name()?.to_str())
                 .unwrap_or(""),
         );
+        if let Some((vendor, product)) = app.package_name().and_then(|s| s.split_once('.'))
+            && publishers.contains(&compact(vendor))
+            && !generic(&compact(product))
+        {
+            add(compact(product), Source::Name);
+        }
         let key = install.replace(' ', "");
         if !publishers.contains(&key) {
             add(key, Source::Name)
@@ -174,6 +209,51 @@ impl Names {
             keys,
             publisher: publishers,
         }
+    }
+
+    // Extra storage names alone cannot establish ownership or identify processes.
+    pub(crate) fn data_names(&self, app: &App, product: &str) -> Vec<(String, Reason)> {
+        let product = compact(product);
+        let mut extra = Vec::new();
+        if length(&product) < 3 || protected(&product) || generic(&product) {
+            return extra;
+        }
+        let dir = app
+            .storage_base()
+            .and_then(|p| p.file_name()?.to_str())
+            .map(compact);
+        let name = normalize(&app.name);
+        let titled = |key: &str| {
+            let mut prefix = String::new();
+            name.split_whitespace().any(|word| {
+                prefix.push_str(word);
+                prefix == key
+            })
+        };
+        let major = app.version.split('.').next().unwrap_or_default();
+        if !major.is_empty()
+            && major.bytes().all(|b| b.is_ascii_digit())
+            && let Some(base) = &dir
+            && base == &format!("{product}{major}")
+            && titled(base)
+        {
+            for vendor in &self.publisher {
+                let key = format!("{vendor}{major}");
+                if !protected(vendor)
+                    && !generic(vendor)
+                    && vendor != &product
+                    && !self.primary().any(|id| id == key)
+                {
+                    extra.push((key, Reason::Vendor));
+                }
+            }
+        } else if !titled(&product) && dir.as_deref() != Some(&product) {
+            return extra;
+        }
+        if !self.primary().any(|id| id == product) && !self.publisher.contains(&product) {
+            extra.push((product, Reason::Product));
+        }
+        extra
     }
 
     pub fn empty(&self) -> bool {
@@ -297,8 +377,43 @@ pub fn clean_local(path: &Path) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn product_and_publisher_aliases_require_corroboration() {
+        let mut app = App {
+            name: "Silver Leaf 7 Studio".into(),
+            publisher: "Northstar LLC".into(),
+            version: "7.2".into(),
+            exe: r"D:\Tools\SilverLeaf7\engine.exe".into(),
+            uninstall: r"D:\Tools\SilverLeaf7\remove.exe".into(),
+            ..Default::default()
+        };
+        let aliases = |app: &App, product: &str| Names::new(app).data_names(app, product);
+        let product = ("silverleaf".into(), Reason::Product);
+        assert_eq!(
+            aliases(&app, "SilverLeaf"),
+            [("northstar7".into(), Reason::Vendor), product.clone()]
+        );
+        for name in ["Sil", "SilverLea", "Other", "Launcher", "Windows"] {
+            assert!(aliases(&app, name).is_empty());
+        }
+        let only_product = [product];
+        app.version = "8.0".into();
+        assert_eq!(aliases(&app, "SilverLeaf"), only_product);
+        app.version = "7.2".into();
+        app.name = "SilverLeaf 70 Studio".into();
+        assert_eq!(aliases(&app, "SilverLeaf"), only_product);
+        app.uninstall.clear();
+        app.name = "SilverLeaf 7 Studio".into();
+        assert_eq!(aliases(&app, "SilverLeaf"), only_product);
+        assert!(!Names::new(&app).primary().any(|id| id == "silverleaf"));
+    }
+
+    #[test]
     fn normalization() {
         for (s, expected) in [
+            ("32bit", ""),
+            ("64BIT", ""),
+            ("AMD64", ""),
+            ("Editor64bit", "editor64bit"),
             ("7-Zip 23.01 (x64)", "7 zip"),
             ("Mozilla Firefox (x64 en-US)", "mozilla firefox"),
             ("Notepad++ (64-bit x64)", "notepad"),

@@ -28,10 +28,12 @@ pub enum Event {
     Query(String),
     Find,
     Submit,
+    CancelScan,
     Toggle(usize),
     Open(usize),
     Resize,
     ThemeChanged,
+    Activated,
     Refresh,
     Tick,
     Drop(PathBuf),
@@ -130,7 +132,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 return 0;
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => send(hwnd, Event::ThemeChanged),
-            WM_ACTIVATE if w & 0xffff != 0 => send(hwnd, Event::Refresh),
+            WM_ACTIVATE if w & 0xffff != 0 => send(hwnd, Event::Activated),
             WM_TIMER if w == TIMER => {
                 send(hwnd, Event::Tick);
                 return 0;
@@ -293,7 +295,6 @@ impl Window {
                 HISTORY,
                 LANGUAGE,
                 THEME,
-                ADMIN,
                 SEARCH,
                 APPS,
                 SEARCH_BY_NAME,
@@ -306,6 +307,7 @@ impl Window {
                 ITEMS,
                 BACKUP,
                 BASEDIR,
+                SCAN_ISSUES,
                 OPEN,
                 FORGET,
                 PRIMARY,
@@ -317,8 +319,13 @@ impl Window {
                         module,
                         id,
                         "LISTBOX",
-                        (LBS_OWNERDRAWFIXED | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS | LBS_NOTIFY)
-                            as u32
+                        (if id == ITEMS {
+                            LBS_OWNERDRAWVARIABLE
+                        } else {
+                            LBS_OWNERDRAWFIXED
+                        } | LBS_NOINTEGRALHEIGHT
+                            | LBS_HASSTRINGS
+                            | LBS_NOTIFY) as u32
                             | WS_VSCROLL,
                     )?,
                     _ => control(hwnd, module, id, "BUTTON", BS_OWNERDRAW as u32)?,
@@ -452,27 +459,37 @@ impl Window {
                     show(h, false)
                 }
             }
-            for (id, rows, rect, row_height) in [
-                (APPS, &view.apps, view.app_list, 56),
-                (ITEMS, &view.items, view.results, 76),
+            for (id, rows, rect) in [
+                (APPS, &view.apps, view.app_list),
+                (ITEMS, &view.items, view.results),
             ] {
                 let h = self.h(id);
                 let before = old.map(|v| if id == APPS { &v.apps } else { &v.items });
                 let reload = before.is_none_or(|prev| {
                     prev.len() != rows.len()
-                        || prev.iter().zip(rows).any(|(a, b)| a.title != b.title)
+                        || prev
+                            .iter()
+                            .zip(rows)
+                            .any(|(a, b)| a.title != b.title || a.group != b.group)
                 }) || old.is_none_or(|v| v.backups != view.backups);
                 let scroll = SendMessageW(h, LB_GETTOPINDEX, 0, 0).max(0);
-                if reload {
+                if reload || changed {
                     SendMessageW(h, WM_SETREDRAW, 0, 0);
-                    SendMessageW(h, LB_RESETCONTENT, 0, 0);
-                    for r in rows {
-                        SendMessageW(h, LB_ADDSTRING, 0, wide(&r.title).as_ptr() as isize);
+                    if reload {
+                        SendMessageW(h, LB_RESETCONTENT, 0, 0);
+                        for r in rows {
+                            SendMessageW(h, LB_ADDSTRING, 0, wide(&r.title).as_ptr() as isize);
+                        }
+                    }
+                    if id == APPS {
+                        SendMessageW(h, LB_SETITEMHEIGHT, 0, skin.px(56) as isize);
+                    } else {
+                        for n in 0..rows.len() {
+                            let height = 76 + view.header_height(n);
+                            SendMessageW(h, LB_SETITEMHEIGHT, n, skin.px(height) as isize);
+                        }
                     }
                     SendMessageW(h, WM_SETREDRAW, 1, 0);
-                }
-                if changed || reload {
-                    SendMessageW(h, LB_SETITEMHEIGHT, 0, skin.px(row_height) as isize);
                 }
                 if id == APPS && (reload || old.is_none_or(|v| v.selected != view.selected)) {
                     SendMessageW(h, LB_SETCURSEL, view.selected.unwrap_or(usize::MAX), 0);
@@ -495,6 +512,10 @@ impl Window {
         unsafe {
             if msg.message == WM_KEYDOWN {
                 let key = msg.wParam as u16;
+                if key == VK_ESCAPE {
+                    send(self.hwnd, Event::CancelScan);
+                    return;
+                }
                 if key == VK_F5 {
                     send(self.hwnd, Event::Refresh);
                     return;
@@ -524,13 +545,16 @@ impl Window {
                 }
                 if msg.hwnd == self.h(ITEMS) && matches!(key, VK_SPACE | VK_RETURN) {
                     let selected = SendMessageW(msg.hwnd, LB_GETCURSEL, 0, 0);
-                    if selected >= 0 {
+                    if selected >= 0
+                        && let Some(f) = frame()
+                        && let Some(row) = f.v.items.get(selected as usize)
+                    {
                         send(
                             self.hwnd,
                             if key == VK_SPACE {
-                                Event::Toggle(selected as usize)
+                                Event::Toggle(row.source)
                             } else {
-                                Event::Open(selected as usize)
+                                Event::Open(row.source)
                             },
                         );
                     }
@@ -555,19 +579,19 @@ impl Window {
                     {
                         let x = msg.lParam as i16 as i32;
                         let y = (msg.lParam >> 16) as i16 as i32;
-                        if y >= rect.top && y < rect.bottom {
+                        if let Some(f) = frame()
+                            && let Some(row) = f.v.items.get(id)
+                            && y >= rect.top + f.skin.px(f.v.header_height(id))
+                            && y < rect.bottom
+                        {
                             let open = msg.message == WM_RBUTTONUP
-                                || (x
-                                    >= rect.right - (GetDpiForWindow(self.hwnd) as i32 * 95 / 96)
-                                    && frame().is_some_and(|f| {
-                                        f.v.items.get(id).is_some_and(|r| r.open)
-                                    }));
+                                || (row.open && x >= rect.right - f.skin.px(95));
                             send(
                                 self.hwnd,
                                 if open {
-                                    Event::Open(id)
+                                    Event::Open(row.source)
                                 } else {
-                                    Event::Toggle(id)
+                                    Event::Toggle(row.source)
                                 },
                             )
                         }

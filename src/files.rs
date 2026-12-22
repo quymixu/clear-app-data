@@ -34,16 +34,7 @@ pub(crate) fn commit(from: &Path, to: &Path) -> io::Result<()> {
     ancestors(from)?;
     ancestors(to)?;
     check(from.parent() == to.parent() && !to.try_exists()?)?;
-    match fs::rename(from, to) {
-        Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            ancestors(from)?;
-            ancestors(to)?;
-            check(!to.try_exists()?)?;
-            fs::rename(from, to)
-        }
-        other => other,
-    }
+    fs::rename(from, to)
 }
 pub(crate) fn file_read(path: &Path) -> io::Result<File> {
     ancestors(path)?;
@@ -75,19 +66,41 @@ fn folder_shape(path: &Path, base: &Path, two_levels: bool) -> bool {
     }
     two_levels && parent.parent().is_some_and(|p| same(p, base)) && !skip_base(leaf(parent))
 }
-pub fn allowed_folder(item: &Item, roots: &Roots, apps: &[App], restoring: bool) -> io::Result<()> {
+pub(crate) fn allowed_data(
+    item: &Item,
+    roots: &Roots,
+    apps: &[App],
+    app: &App,
+    restoring: bool,
+) -> io::Result<()> {
     let path = &item.path;
-    check(item.folder() && item.value.is_none() && clean_local(path))?;
+    check(!item.registry() && item.value.is_none())?;
     ancestors(path)?;
     let permitted = |p: &Path| {
-        !overlaps(p, &roots.own)
-            && !overlaps(p, &roots.local.join("Clear App Data"))
-            && !roots.bases().iter().any(|(_, r)| within(r, p))
+        roots.allows(p)
             && !apps
                 .iter()
                 .flat_map(App::folders)
                 .any(|install| overlaps(p, install))
     };
+    if within(path, &roots.local.join("Packages")) {
+        return check(
+            item.profile.is_none()
+                && roots.package_stores(app).any(|store| {
+                    let matches = match item.place {
+                        Place::Package => same(path, &store),
+                        Place::Cache => {
+                            cache_owner(path).is_some_and(|owner| package_cache(&store, owner))
+                        }
+                        _ => false,
+                    };
+                    matches && store.is_dir() && permitted(&store)
+                }),
+        );
+    }
+    if item.discovery() {
+        return check(item.profile.is_none() && drive_location(item, roots, apps, app));
+    }
     check(permitted(path))?;
     if let Some(profile) = &item.profile {
         let storage = roots.storage(profile);
@@ -148,17 +161,73 @@ fn ordered(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
     files.sort_by_cached_key(|e| e.file_name().encode_wide().collect::<Vec<_>>());
     Ok(files)
 }
-fn safe_entry(entry: &fs::DirEntry, data_only: bool) -> io::Result<fs::Metadata> {
+fn safe_entry(entry: &fs::DirEntry, item: Option<&Item>) -> io::Result<fs::Metadata> {
     let md = entry.metadata()?;
-    check(
-        !link(&md)
-            && !entry.file_name().eq_ignore_ascii_case(".git")
-            && (!data_only || !md.is_file() || !binary(&entry.path())),
-    )?;
+    check(!link(&md))?;
+    if let Some(item) = item {
+        check(item.discovery() || !entry.file_name().eq_ignore_ascii_case(".git"))?;
+        check(item.profile.is_none() || !md.is_file() || !binary(&entry.path()))?;
+    }
     Ok(md)
 }
+fn inspect_file(
+    path: &Path,
+    dest: Option<&Path>,
+    buf: &mut [u8],
+    hash: &mut Sha256,
+) -> io::Result<u64> {
+    let mut input = file_read(path)?;
+    let mut out = if let Some(to) = dest {
+        ancestors(to)?;
+        Some(File::create_new(to)?)
+    } else {
+        None
+    };
+    let mut file_hash = Sha256::new();
+    let mut bytes = 0;
+    loop {
+        let n = input.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(f) = out.as_mut() {
+            f.write_all(&buf[..n])?
+        }
+        file_hash.update(&buf[..n]);
+        bytes += n as u64
+    }
+    if let Some(mut f) = out {
+        use std::os::windows::fs::FileTimesExt;
+        let md = input.metadata()?;
+        f.flush()?;
+        f.set_times(
+            fs::FileTimes::new()
+                .set_created(md.created()?)
+                .set_accessed(md.accessed()?)
+                .set_modified(md.modified()?),
+        )?;
+        f.set_permissions(md.permissions())?
+    }
+    hash.update(file_hash.finalize());
+    Ok(bytes)
+}
 // The digest format and the LIFO traversal match Clear App Data backup format 2.
-pub(crate) fn inspect(source: &Path, dest: Option<&Path>, data_only: bool) -> io::Result<Stats> {
+pub(crate) fn inspect(source: &Path, dest: Option<&Path>, item: &Item) -> io::Result<Stats> {
+    let mut buf = vec![0; 81920];
+    let mut hash = Sha256::new();
+    if item.discovery() {
+        // Unlike standard app folders, these destinations are not fixed by the profile.
+        hash.update(item.path.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+    }
+    if item.place == Place::FoundFile {
+        let bytes = inspect_file(source, dest, &mut buf, &mut hash)?;
+        return Ok(Stats {
+            count: 1,
+            bytes,
+            digest: format!("{:X}", hash.finalize()),
+        });
+    }
     ancestors(source)?;
     check(fs::symlink_metadata(source)?.is_dir())?;
     if let Some(target) = dest {
@@ -167,13 +236,11 @@ pub(crate) fn inspect(source: &Path, dest: Option<&Path>, data_only: bool) -> io
         fs::create_dir(target)?
     }
     let mut stack = vec![source.to_owned()];
-    let mut hash = Sha256::new();
     let mut count = 0;
     let mut bytes = 0;
-    let mut buf = vec![0; 81920];
     while let Some(folder) = stack.pop() {
         for e in ordered(&folder)? {
-            let md = safe_entry(&e, data_only)?;
+            let md = safe_entry(&e, Some(item))?;
             let path = e.path();
             let relative = path.strip_prefix(source).map_err(|_| blocked())?;
             let text = relative.to_str().ok_or_else(invalid)?;
@@ -190,37 +257,7 @@ pub(crate) fn inspect(source: &Path, dest: Option<&Path>, data_only: bool) -> io
                 stack.push(path);
                 continue;
             }
-            let mut input = file_read(&path)?;
-            let mut out = if let Some(to) = &output {
-                ancestors(to)?;
-                Some(File::create_new(to)?)
-            } else {
-                None
-            };
-            let mut file_hash = Sha256::new();
-            loop {
-                let n = input.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                if let Some(f) = out.as_mut() {
-                    f.write_all(&buf[..n])?
-                }
-                file_hash.update(&buf[..n]);
-                bytes += n as u64
-            }
-            if let Some(mut f) = out {
-                use std::os::windows::fs::FileTimesExt;
-                f.flush()?;
-                f.set_times(
-                    fs::FileTimes::new()
-                        .set_created(md.created()?)
-                        .set_accessed(md.accessed()?)
-                        .set_modified(md.modified()?),
-                )?;
-                f.set_permissions(md.permissions())?
-            }
-            hash.update(file_hash.finalize());
+            bytes += inspect_file(&path, output.as_deref(), &mut buf, &mut hash)?;
             count += 1;
         }
     }
@@ -230,15 +267,18 @@ pub(crate) fn inspect(source: &Path, dest: Option<&Path>, data_only: bool) -> io
         digest: format!("{:X}", hash.finalize()),
     })
 }
-pub(crate) fn preflight(path: &Path, strict: bool) -> io::Result<()> {
+pub(crate) fn preflight(path: &Path, item: Option<&Item>) -> io::Result<()> {
     ancestors(path)?;
+    if item.is_some_and(|i| i.place == Place::FoundFile) {
+        return check(fs::symlink_metadata(path)?.is_file());
+    }
     check(fs::symlink_metadata(path)?.is_dir())?;
     let mut stack = vec![path.to_owned()];
     while let Some(dir) = stack.pop() {
         ancestors(&dir)?;
         for entry in fs::read_dir(&dir)? {
             let e = entry?;
-            let m = safe_entry(&e, strict)?;
+            let m = safe_entry(&e, item)?;
             check(clean_local(&e.path()))?;
             if m.is_dir() {
                 stack.push(e.path())
@@ -263,7 +303,7 @@ fn purge_children(dir: &Path) -> io::Result<()> {
     ancestors(dir)?;
     for entry in fs::read_dir(dir)? {
         let e = entry?;
-        let md = safe_entry(&e, false)?;
+        let md = safe_entry(&e, None)?;
         if md.is_dir() {
             purge_children(&e.path())?
         } else {
@@ -276,31 +316,74 @@ fn purge_children(dir: &Path) -> io::Result<()> {
 }
 pub(crate) fn purge_reserved(path: &Path, parent: &Path) -> io::Result<()> {
     check(path.parent() == Some(parent) && clean_local(path) && parent.is_absolute())?;
-    preflight(path, false)?;
+    preflight(path, None)?;
     purge_children(path)
 }
-pub(crate) fn remove_data(
-    path: &Path,
-    expected: Option<&Stats>,
-    data_only: bool,
-) -> io::Result<()> {
+pub(crate) fn discard(item: &Item, path: &Path, parent: &Path) -> io::Result<()> {
+    if item.folder() {
+        purge_reserved(path, parent)
+    } else {
+        check(path.parent() == Some(parent))?;
+        ancestors(path)?;
+        writable(path)?;
+        fs::remove_file(path)
+    }
+}
+// Keep the Windows-created package directory and its permissions in place.
+fn transfer(item: &Item, from: &Path, to: &Path) -> io::Result<()> {
+    if item.place != Place::Package {
+        return commit(from, to);
+    }
+    ancestors(to)?;
+    check(from.parent() == to.parent())?;
+    let entries = ordered(from)?;
+    let staging = from == item.path;
+    if staging {
+        fs::create_dir(to)?;
+    } else {
+        check(to == item.path && fs::read_dir(to)?.next().is_none())?;
+    }
+    for (i, entry) in entries.iter().enumerate() {
+        let target = to.join(entry.file_name());
+        let result = target
+            .try_exists()
+            .and_then(|exists| check(!exists))
+            .and_then(|_| fs::rename(entry.path(), target));
+        if let Err(e) = result {
+            for moved in entries[..i].iter().rev() {
+                check(!moved.path().try_exists()?)?;
+                fs::rename(to.join(moved.file_name()), moved.path())?;
+            }
+            if staging {
+                fs::remove_dir(to)?;
+            }
+            return Err(e);
+        }
+    }
+    if !staging {
+        fs::remove_dir(from)?;
+    }
+    Ok(())
+}
+pub(crate) fn remove_data(item: &Item, expected: Option<&Stats>) -> io::Result<()> {
+    let path = &item.path;
     let temp = sibling(path, "clear")?;
-    preflight(path, data_only)?;
-    commit(path, &temp)?;
+    preflight(path, Some(item))?;
+    transfer(item, path, &temp)?;
     let result = (|| {
         if let Some(saved) = expected
-            && &inspect(&temp, None, data_only)? != saved
+            && &inspect(&temp, None, item)? != saved
         {
             return Err(invalid());
         }
-        purge_reserved(&temp, path.parent().ok_or_else(blocked)?)
+        discard(item, &temp, path.parent().ok_or_else(blocked)?)
     })();
-    if result.is_err() && !path.exists() && temp.exists() {
-        commit(&temp, path)?
+    if result.is_err() && temp.exists() && (item.place == Place::Package || !path.exists()) {
+        transfer(item, &temp, path)?
     }
     result
 }
-pub(crate) fn restore_folder(
+pub(crate) fn restore_data(
     item: &Item,
     stored: &Path,
     expected: &impl Fn(&Stats) -> bool,
@@ -312,28 +395,28 @@ pub(crate) fn restore_folder(
     let staging = sibling(target, "restore")?;
     let old = sibling(target, "old")?;
     let result = (|| {
-        let stats = inspect(stored, Some(&staging), item.profile.is_some())?;
+        let stats = inspect(stored, Some(&staging), item)?;
         if !expected(&stats) {
             return Err(invalid());
         }
         let replace = target.try_exists()?;
         if replace {
-            preflight(target, item.profile.is_some())?;
-            commit(target, &old)?;
+            preflight(target, Some(item))?;
+            transfer(item, target, &old)?;
         }
-        if let Err(e) = commit(&staging, target) {
+        if let Err(e) = transfer(item, &staging, target) {
             if replace {
-                commit(&old, target)?
+                transfer(item, &old, target)?
             }
             return Err(e);
         }
         if replace {
-            purge_reserved(&old, parent)?
+            discard(item, &old, parent)?
         }
         Ok(())
     })();
     if staging.exists() {
-        let _ = purge_reserved(&staging, parent);
+        let _ = discard(item, &staging, parent);
     }
     result
 }

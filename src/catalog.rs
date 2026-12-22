@@ -1,4 +1,4 @@
-use crate::names::{clean, clean_local, exe_path};
+use crate::names::{clean, clean_local, compact, exe_path, generic, protected, same};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -6,8 +6,17 @@ use std::{
     path::{Path, PathBuf},
     sync::LazyLock,
 };
+use windows::{
+    ApplicationModel::{Package, PackageSignatureKind},
+    Management::Deployment::{PackageManager, PackageTypes},
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    core::HSTRING,
+};
 use windows_sys::Win32::{
-    Storage::FileSystem::GetDriveTypeW, System::Environment::ExpandEnvironmentStringsW,
+    Storage::FileSystem::{
+        GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    },
+    System::Environment::ExpandEnvironmentStringsW,
 };
 use winreg::{RegKey, enums::*};
 
@@ -22,6 +31,12 @@ pub struct App {
     pub uninstall: PathBuf,
 }
 impl App {
+    pub fn package_family(&self) -> Option<&str> {
+        self.id.strip_prefix("appx:")
+    }
+    pub(crate) fn package_name(&self) -> Option<&str> {
+        self.package_family()?.split_once('_').map(|(name, _)| name)
+    }
     pub fn manual(&self) -> bool {
         self.id.starts_with("lookup:")
     }
@@ -43,29 +58,102 @@ impl App {
         .flatten()
         .filter(|p| clean_local(p))
     }
+    // This only corroborates storage paths. It never changes process ownership.
+    pub(crate) fn storage_base(&self) -> Option<&Path> {
+        if self.package_family().is_some() {
+            return None;
+        }
+        let inferred = self.install.as_os_str().is_empty();
+        let dir = if inferred {
+            let dir = self.exe.parent()?;
+            if !same(dir, self.uninstall.parent()?) || same(&self.exe, &self.uninstall) {
+                return None;
+            }
+            dir
+        } else {
+            &self.install
+        };
+        let key = compact(dir.file_name()?.to_str()?);
+        (clean_local(dir) && !protected(&key) && !(inferred && generic(&key))).then_some(dir)
+    }
     pub fn label(&self) -> String {
-        if self.publisher.is_empty() {
+        if let Some(name) = self.package_name() {
+            format!("MSIX · {name}")
+        } else if self.publisher.is_empty() {
             self.version.clone()
         } else {
             self.publisher.clone()
         }
     }
     pub fn filter(&self, search: &str) -> bool {
+        if search.is_empty() {
+            return true;
+        }
         let name = self.name.to_lowercase();
         let publisher = self.publisher.to_lowercase();
+        let package = self.package_name().unwrap_or_default().to_ascii_lowercase();
         let exe = self
             .exe
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
-        search
-            .split_whitespace()
-            .all(|term| name.contains(term) || publisher.contains(term) || exe.contains(term))
+        search.split_whitespace().all(|term| {
+            name.contains(term)
+                || publisher.contains(term)
+                || exe.contains(term)
+                || package.contains(term)
+        })
     }
 }
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+pub(crate) fn product_info(exe: &Path) -> Option<(String, String)> {
+    let path = wide(exe.to_str()?);
+    // SAFETY: the path is terminated and the version block is sized in bytes.
+    let bytes = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut()) };
+    if bytes == 0 {
+        return None;
+    }
+    let mut block = vec![0u16; (bytes as usize).div_ceil(2)];
+    // SAFETY: the buffer has the requested writable capacity for the call.
+    if unsafe { GetFileVersionInfoW(path.as_ptr(), 0, bytes, block.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let query = |key: &str| {
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0;
+        // SAFETY: both outputs are live. Only read ranges inside the owned block.
+        if unsafe {
+            VerQueryValueW(
+                block.as_ptr().cast(),
+                wide(key).as_ptr(),
+                &mut ptr,
+                &mut len,
+            )
+        } == 0
+        {
+            return None;
+        }
+        let start = ptr.addr().checked_sub(block.as_ptr().addr())? / 2;
+        Some((block.get(start..)?, len as usize))
+    };
+    // Translation lengths are bytes, string lengths are UTF-16 code units.
+    let (table, bytes) = query(r"\VarFileInfo\Translation")?;
+    let (languages, _) = table.get(..bytes / 2)?.as_chunks::<2>();
+    languages.iter().find_map(|[lang, code]| {
+        let field = |key: &str| {
+            let (value, len) = query(&format!(r"\StringFileInfo\{lang:04x}{code:04x}\{key}"))?;
+            let value = String::from_utf16(value.get(..len)?).ok()?;
+            let value = value.trim_end_matches('\0').trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        Some((
+            field("ProductName")?,
+            field("CompanyName").unwrap_or_default(),
+        ))
+    })
 }
 pub fn expand(s: &str) -> String {
     if !s.contains('%') {
@@ -195,8 +283,65 @@ pub fn installed() -> Vec<App> {
             }
         }
     }
+    // Catalog and action workers each own their WinRT apartment.
+    // SAFETY: release all WinRT objects on this thread before balancing initialization.
+    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() {
+        add_packages(&mut apps);
+        unsafe { RoUninitialize() };
+    }
     apps.sort_by_cached_key(|a| a.name.to_lowercase());
     apps
+}
+
+fn add_packages(apps: &mut Vec<App>) {
+    let Ok(packages) = PackageManager::new().and_then(|manager| {
+        manager.FindPackagesByUserSecurityIdWithPackageTypes(&HSTRING::new(), PackageTypes::Main)
+    }) else {
+        return;
+    };
+    let mut seen = HashSet::new();
+    for package in packages {
+        if let Some(app) = packaged_app(&package)
+            && seen.insert(app.id.to_ascii_lowercase())
+        {
+            apps.push(app);
+        }
+    }
+}
+
+fn packaged_app(package: &Package) -> Option<App> {
+    if package.SignatureKind().ok()? == PackageSignatureKind::System || package.IsStub().ok()? {
+        return None;
+    }
+    // A main package can also be a codec or a shell extension without an app.
+    let entries = package.GetAppListEntries().ok()?;
+    let first = entries.GetAt(0).ok()?;
+    let id = package.Id().ok()?;
+    let family = id.FamilyName().ok()?;
+    let version = id.Version().ok()?;
+    let name = if entries.Size().ok()? == 1 {
+        first.DisplayInfo().and_then(|info| info.DisplayName())
+    } else {
+        package.DisplayName()
+    };
+    let name = name
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| id.Name().ok())?;
+    Some(App {
+        id: format!("appx:{family}"),
+        name: name.to_string_lossy(),
+        publisher: package
+            .PublisherDisplayName()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        version: format!(
+            "{}.{}.{}.{}",
+            version.Major, version.Minor, version.Build, version.Revision
+        ),
+        install: package.InstalledPath().ok()?.to_string_lossy().into(),
+        ..Default::default()
+    })
 }
 pub fn require_current(app: &App, all: &[App]) -> io::Result<()> {
     if !app.manual() && !all.iter().any(|other| other == app) {

@@ -1,7 +1,7 @@
 use crate::{
     catalog::{App, text_value},
     names::*,
-    scan::{Context, Item, Mode, Place, leaf},
+    scan::{Context, Item, Mode, Place, leaf, storage_field},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -17,16 +17,9 @@ use winreg::{RegKey, RegValue, enums::*};
 const USER: &str = "HKEY_CURRENT_USER";
 const MACHINE: &str = "HKEY_LOCAL_MACHINE";
 const DEPTH: usize = 24;
-fn field(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-fn reserved(name: &str) -> bool {
-    let key = field(name);
+fn reserved(key: &str) -> bool {
     matches!(
-        key.as_str(),
+        key,
         "class"
             | "classes"
             | "clsid"
@@ -43,15 +36,12 @@ fn reserved(name: &str) -> bool {
             | "run"
             | "runonce"
             | "startup"
-            | "services"
             | "apppaths"
             | "registration"
-            | "serial"
             | "productid"
             | "productcode"
             | "displayicon"
             | "modifypath"
-            | "quietuninstallstring"
     ) || [
         "install",
         "licen",
@@ -69,23 +59,24 @@ fn reserved(name: &str) -> bool {
     .iter()
     .any(|p| key.contains(p))
 }
-fn path_field(name: &str) -> bool {
-    let key = field(name);
-    [
-        "path",
-        "location",
-        "directory",
-        "dir",
-        "executable",
-        "exe",
-        "exe32",
-        "exe64",
-    ]
-    .iter()
-    .any(|p| key.ends_with(p))
+fn restricted_field(name: &str) -> bool {
+    let key = alphanumeric(name);
+    reserved(&key)
+        || [
+            "path",
+            "location",
+            "directory",
+            "dir",
+            "executable",
+            "exe",
+            "exe32",
+            "exe64",
+        ]
+        .iter()
+        .any(|p| key.ends_with(p))
 }
 fn program_field(name: &str) -> bool {
-    let f = field(name);
+    let f = alphanumeric(name);
     for suffix in ["path", "location", "directory", "dir"] {
         if let Some(s) = f.strip_suffix(suffix) {
             return matches!(
@@ -112,11 +103,12 @@ fn linked(app: &App, paths: &[PathBuf]) -> bool {
         && paths.iter().all(|p| {
             clean_local(p)
                 && (same(p, &app.exe)
-                    || (clean_local(&app.install)
-                        && !protected(&compact(leaf(&app.install)))
-                        && (same(p, &app.install)
-                            || (p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-                                && within(p, &app.install)))))
+                    || app.storage_base().is_some_and(|dir| {
+                        same(p, dir)
+                            || (!app.install.as_os_str().is_empty()
+                                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                                && within(p, dir))
+                    }))
         })
 }
 fn blocked(name: &str) -> bool {
@@ -133,10 +125,11 @@ fn blocked(name: &str) -> bool {
     )
 }
 fn preference(value: &str) -> bool {
-    !value.trim().is_empty()
-        && !value.chars().any(char::is_control)
-        && !path_field(value)
-        && !reserved(value)
+    !value.trim().is_empty() && !value.chars().any(char::is_control) && !restricted_field(value)
+}
+fn installer_field(name: &str) -> bool {
+    let key = alphanumeric(name);
+    key.ends_with("dll") || key.contains("shortcut")
 }
 fn invalid() -> io::Error {
     io::Error::new(
@@ -251,9 +244,14 @@ impl Info {
     }
     fn registration(&self, k: &RegKey, depth: usize) -> bool {
         depth > DEPTH
-            || self.values.iter().any(|v| path_field(v) || reserved(v))
+            || self
+                .values
+                .iter()
+                .any(|v| restricted_field(v) || installer_field(v))
             || self.children.iter().any(|name| {
-                reserved(name)
+                let key = alphanumeric(name);
+                reserved(&key)
+                    || matches!(key.as_str(), "setup" | "components")
                     || k.open_subkey(name)
                         .and_then(|sub| Ok(Info::read(&sub)?.registration(&sub, depth + 1)))
                         .unwrap_or(true)
@@ -267,7 +265,8 @@ pub fn scan(ctx: &Context<'_>, items: &mut Vec<Item>) {
         (Place::MachineRegistry, MACHINE, "SOFTWARE"),
         (Place::MachineRegistry, MACHINE, r"SOFTWARE\WOW6432Node"),
     ] {
-        if ctx.stopped() {
+        if ctx.stopped() || (ctx.app.package_family().is_some() && place == Place::MachineRegistry)
+        {
             return;
         }
         let h = hive(place);
@@ -285,8 +284,7 @@ pub(crate) fn scan_view(
     let Ok(root) = h.open_subkey(base) else {
         return;
     };
-    let deep = ctx.mode == Mode::Deep
-        && place == Place::UserRegistry
+    let search_links = ctx.mode == Mode::Deep
         && (!ctx.app.exe.as_os_str().is_empty() || !ctx.app.install.as_os_str().is_empty());
     let mut candidates = BTreeMap::new();
     for name in root.enum_keys().flatten() {
@@ -306,7 +304,7 @@ pub(crate) fn scan_view(
             candidates.insert(path.clone(), r);
         }
         let add_link = |map: &mut BTreeMap<String, Reason>, p: &str| {
-            if deep
+            if search_links
                 && !map.contains_key(p)
                 && let Ok(k) = h.open_subkey(p)
                 && let Ok(info) = Info::read(&k)
@@ -329,7 +327,11 @@ pub(crate) fn scan_view(
         };
         for child in k.enum_keys().flatten() {
             let sub = format!(r"{path}\{child}");
-            if !exact && let Some(r) = ctx.names.matches(&child, false) {
+            if !exact
+                && let Some(r) = (vendor && ctx.vendor_product(&child))
+                    .then_some(Reason::ByVendor)
+                    .or_else(|| ctx.names.matches(&child, false))
+            {
                 candidates.insert(
                     sub.clone(),
                     if r == Reason::Exact && !ctx.app.manual() {
@@ -384,6 +386,20 @@ pub(crate) fn scan_view(
         if !ownership.exact() {
             continue;
         }
+        if ctx.mode == Mode::Deep && matches!(ownership, Reason::Executable | Reason::Install) {
+            for field_name in info
+                .values
+                .iter()
+                .filter(|v| storage_field(&alphanumeric(v)))
+            {
+                if let Some(value) = text_value(&k, field_name) {
+                    let path = PathBuf::from(clean(&value));
+                    if clean_local(&path) {
+                        ctx.configured.borrow_mut().push(path);
+                    }
+                }
+            }
+        }
         let item = Item {
             path,
             place,
@@ -401,7 +417,32 @@ pub(crate) fn scan_view(
                 && place == Place::UserRegistry
                 && ownership.strength() >= 3
             {
-                for v in info.values.into_iter().filter(|v| preference(v)) {
+                // User preferences can sit beside installer and shell keys.
+                if ownership == Reason::Exact && ctx.app.package_family().is_none() {
+                    for name in &info.children {
+                        let path = item.path.join(name);
+                        if matches!(
+                            alphanumeric(name).as_str(),
+                            "general" | "preferences" | "options"
+                        ) && parts(&path, place, None).is_ok()
+                            && let Ok(sub) = k.open_subkey(name)
+                            && let Ok(data) = Info::read(&sub)
+                            && !data.values.is_empty()
+                            && !data.registration(&sub, 0)
+                        {
+                            items.push(Item {
+                                path,
+                                ..item.clone()
+                            });
+                        }
+                    }
+                }
+                for v in info.values.into_iter().filter(|v| {
+                    preference(v)
+                        && !installer_field(v)
+                        && !v.eq_ignore_ascii_case("Version")
+                        && !v.eq_ignore_ascii_case("DisplayVersion")
+                }) {
                     items.push(Item {
                         value: Some(v),
                         ..item.clone()
@@ -455,7 +496,7 @@ fn encode(s: &str) -> Vec<u8> {
 }
 impl Field {
     fn read(k: &RegKey, name: String) -> io::Result<Self> {
-        if reserved(&name) || path_field(&name) {
+        if restricted_field(&name) {
             return Err(invalid());
         }
         let v = k.get_raw_value(&name)?;
@@ -531,7 +572,7 @@ impl Field {
 }
 impl Branch {
     fn read(k: &RegKey, name: String, value: Option<&str>, depth: usize) -> io::Result<Self> {
-        if depth > DEPTH || reserved(&name) {
+        if depth > DEPTH || reserved(&alphanumeric(&name)) {
             return Err(invalid());
         }
         let (mut keys, mut fields) = if let Some(v) = value {
@@ -558,7 +599,7 @@ impl Branch {
         if depth > DEPTH
             || (depth == 0) != self.name.is_empty()
             || self.name.contains(['\\', '/', '\0'])
-            || reserved(&self.name)
+            || reserved(&alphanumeric(&self.name))
             || matches!(self.name.as_str(), "." | "..")
         {
             return Err(invalid());
@@ -567,8 +608,7 @@ impl Branch {
         for f in &self.fields {
             if !seen.insert(f.name.to_uppercase())
                 || f.name.contains('\0')
-                || reserved(&f.name)
-                || path_field(&f.name)
+                || restricted_field(&f.name)
             {
                 return Err(invalid());
             }

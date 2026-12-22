@@ -26,8 +26,21 @@ mod tests;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Folder,
+    File,
     RegistryKey,
     RegistryValue,
+}
+impl Kind {
+    fn of(item: &Item) -> Self {
+        match item.place {
+            Place::FoundFile => Self::File,
+            Place::UserRegistry | Place::MachineRegistry if item.value.is_some() => {
+                Self::RegistryValue
+            }
+            Place::UserRegistry | Place::MachineRegistry => Self::RegistryKey,
+            _ => Self::Folder,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -139,14 +152,15 @@ impl Entry {
     }
     fn valid(&self, v: u8) -> bool {
         let item = self.item();
-        if item.folder() != (self.kind == Kind::Folder)
-            || (self.kind == Kind::RegistryValue) != item.value.is_some()
-            || (item.value.is_some() && v == 1)
-            || (item.profile.is_some() && (!item.folder() || v == 1))
+        if self.kind != Kind::of(&item)
+            || (item.value.is_some() && (!item.registry() || v == 1))
+            || (item.profile.is_some() && (!item.folder() || item.discovery() || v == 1))
+            || (item.discovery() && v == 1)
+            || (self.kind == Kind::File && self.file_count != Some(1))
         {
             return false;
         }
-        if item.folder() {
+        if !item.registry() {
             if !clean_local(&item.path) || item.profile.as_ref().is_some_and(|p| !clean_local(p)) {
                 return false;
             }
@@ -156,7 +170,7 @@ impl Entry {
         let Some(rest) = self.stored_as.strip_prefix("item-") else {
             return false;
         };
-        let number = if item.folder() {
+        let number = if !item.registry() {
             rest
         } else {
             let Some(stem) = rest.strip_suffix(if v == 1 { ".reg" } else { ".json" }) else {
@@ -164,7 +178,7 @@ impl Entry {
             };
             stem
         };
-        let hash = if item.folder() {
+        let hash = if !item.registry() {
             self.folder_sha256.as_ref()
         } else {
             self.registry_sha256.as_ref()
@@ -173,7 +187,7 @@ impl Entry {
             && number.bytes().all(|c| c.is_ascii_digit())
             && (v == 1
                 || (hash.is_some()
-                    && (!item.folder()
+                    && (item.registry()
                         || (self.file_count.is_some() && self.size_bytes.is_some()))))
             && hash.is_none_or(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
     }
@@ -196,10 +210,10 @@ impl Entry {
         }
         Ok(data)
     }
-    fn verify_copy(&self, folder: &Path) -> io::Result<()> {
+    fn verify_copy(&self, folder: &Path, item: &Item) -> io::Result<()> {
         let path = folder.join("items").join(&self.stored_as);
-        if self.kind == Kind::Folder {
-            if !self.matches(&inspect(&path, None, self.storage_profile.is_some())?) {
+        if !item.registry() {
+            if !self.matches(&inspect(&path, None, item)?) {
                 return Err(invalid());
             }
         } else {
@@ -339,10 +353,16 @@ impl Drop for Pending {
         }
     }
 }
-struct Saved {
-    item: Item,
-    folder: Option<Stats>,
-    registry: Option<Snapshot>,
+enum Saved {
+    Data(Option<Stats>),
+    Registry(Snapshot),
+}
+fn stored_as(item: &Item, i: usize) -> String {
+    format!(
+        "item-{:02}{}",
+        i + 1,
+        if item.registry() { ".json" } else { "" }
+    )
 }
 fn sha(data: &[u8]) -> String {
     format!("{:X}", Sha256::digest(data))
@@ -357,9 +377,6 @@ impl Engine<'_> {
         if item.machine() && !self.admin {
             return Err(io::Error::from_raw_os_error(740));
         }
-        if !item.folder() {
-            registry::parts(&item.path, item.place, item.value.as_deref())?;
-        }
         Ok(())
     }
     fn prepare(
@@ -368,59 +385,46 @@ impl Engine<'_> {
         item: &Item,
         pending: Option<&Pending>,
         i: usize,
-        hive: &RegKey,
-    ) -> io::Result<(Saved, Entry)> {
+        hive: &dyn Fn(Place) -> RegKey,
+    ) -> io::Result<(Saved, Option<Entry>)> {
         self.authority(item)?;
-        let stored_as = format!(
-            "item-{:02}{}",
-            i + 1,
-            if item.folder() { "" } else { ".json" }
-        );
-        let file = pending.map(|p| p.0.join("items").join(&stored_as));
-        let mut entry = Entry {
-            kind: if item.folder() {
-                Kind::Folder
-            } else if item.value.is_some() {
-                Kind::RegistryValue
-            } else {
-                Kind::RegistryKey
-            },
+        let mut entry = pending.map(|_| Entry {
+            kind: Kind::of(item),
             original_path: item.path.clone(),
             location: item.place,
             value_name: item.value.clone(),
             storage_profile: item.profile.clone(),
-            stored_as,
+            stored_as: stored_as(item, i),
             file_count: None,
             size_bytes: None,
             folder_sha256: None,
             registry_sha256: None,
-        };
-        let mut saved = Saved {
-            item: item.clone(),
-            folder: None,
-            registry: None,
-        };
-        if item.folder() {
-            allowed_folder(item, self.roots, self.apps, false)?;
-            if let Some(file) = file {
-                let stats = inspect(&item.path, Some(&file), item.profile.is_some())?;
+        });
+        let output = pending
+            .zip(entry.as_mut())
+            .map(|(p, e)| (p.0.join("items").join(&e.stored_as), e));
+        let saved = if !item.registry() {
+            allowed_data(item, self.roots, self.apps, app, false)?;
+            if let Some((file, entry)) = output {
+                let stats = inspect(&item.path, Some(&file), item)?;
                 entry.size_bytes = Some(stats.bytes);
                 entry.file_count = Some(stats.count);
                 entry.folder_sha256 = Some(stats.digest.clone());
-                saved.folder = Some(stats)
+                Saved::Data(Some(stats))
             } else {
-                preflight(&item.path, item.profile.is_some())?
+                preflight(&item.path, Some(item))?;
+                Saved::Data(None)
             }
         } else {
-            let snapshot = registry::capture(hive, item, Some(app))?;
-            if let Some(file) = file {
+            let snapshot = registry::capture(&hive(item.place), item, Some(app))?;
+            if let Some((file, entry)) = output {
                 let data = serde_json::to_vec(&snapshot)?;
                 create(&file, &data)?;
                 entry.registry_sha256 = Some(sha(&data));
                 entry.size_bytes = Some(data.len() as u64)
             }
-            saved.registry = Some(snapshot)
-        }
+            Saved::Registry(snapshot)
+        };
         Ok((saved, entry))
     }
     fn closed(&self, app: &App) -> io::Result<()> {
@@ -442,8 +446,11 @@ impl Engine<'_> {
         progress: &dyn Fn(usize, usize, &str),
     ) -> io::Result<Report> {
         self.closed(app)?;
-        let fresh = scan(app, self.apps, self.roots, mode, &AtomicBool::new(false));
-        check(!chosen.is_empty() && chosen.iter().all(|i| fresh.iter().any(|f| i.target_eq(f))))?;
+        let cancel = AtomicBool::new(false);
+        let ctx = Context::new(app, self.apps, self.roots, mode, &cancel);
+        let fresh = scan_targets(&ctx, Some(chosen), &|_| {});
+        let targets: HashSet<_> = fresh.iter().map(Item::target).collect();
+        check(!chosen.is_empty() && chosen.iter().all(|i| targets.contains(&i.target())))?;
         self.apply(app, chosen, backup, progress, &registry::hive)
     }
     fn apply(
@@ -455,9 +462,9 @@ impl Engine<'_> {
         hive: &dyn Fn(Place) -> RegKey,
     ) -> io::Result<Report> {
         let mut report = Report::default();
-        let mut items = chosen.to_vec();
+        let mut items: Vec<_> = chosen.iter().collect();
         items.sort_by_key(|i| i.profile.is_none());
-        let mut profiles: HashSet<_> = items.iter().filter_map(|i| i.profile.clone()).collect();
+        let mut profiles: HashSet<_> = items.iter().filter_map(|i| i.profile.as_ref()).collect();
         let base = root(self.roots);
         let pending = if backup {
             ancestors(&base)?;
@@ -472,28 +479,20 @@ impl Engine<'_> {
         };
         let mut saved = Vec::new();
         let mut entries = Vec::new();
-        let total = items.len() * 2;
-        for (i, item) in items.iter().enumerate() {
+        let total = chosen.len() * 2;
+        for (i, item) in items.into_iter().enumerate() {
             progress(i, total, &item.text());
-            match self.prepare(app, item, pending.as_ref(), i, &hive(item.place)) {
+            match self.prepare(app, item, pending.as_ref(), i, hive) {
                 Ok((s, entry)) => {
-                    saved.push(s);
-                    entries.push(entry)
+                    saved.push((item, s));
+                    entries.extend(entry)
                 }
                 Err(e) => {
                     if let Some(p) = &pending {
                         let parent = p.0.join("items");
-                        let file = parent.join(format!(
-                            "item-{:02}{}",
-                            i + 1,
-                            if item.folder() { "" } else { ".json" }
-                        ));
+                        let file = parent.join(stored_as(item, i));
                         if file.try_exists()? {
-                            if item.folder() {
-                                purge_reserved(&file, &parent)?
-                            } else {
-                                fs::remove_file(file)?
-                            }
+                            discard(item, &file, &parent)?
                         }
                     }
                     report.record(
@@ -529,9 +528,8 @@ impl Engine<'_> {
         };
         self.closed(app)?;
         let mut manifest_file = None;
-        for (n, s) in saved.iter().enumerate() {
-            let item = &s.item;
-            progress(items.len() + n, total, &item.text());
+        for (n, (item, saved)) in saved.into_iter().enumerate() {
+            progress(chosen.len() + n, total, &item.text());
             if let Some((dir, manifest)) = &published {
                 let verified = (|| {
                     // Keep the verified manifest open without write/delete sharing until the last item.
@@ -544,31 +542,27 @@ impl Engine<'_> {
                         }
                         manifest_file = Some(file);
                     }
-                    manifest.entries[n].verify_copy(dir)
+                    manifest.entries[n].verify_copy(dir, item)
                 })();
                 if let Err(error) = verified {
                     report.record(item, Stage::Backup, Err(error));
                     continue;
                 }
             }
-            let result = (|| {
-                if item.folder() {
+            let result = match saved {
+                Saved::Data(stats) => (|| {
                     check(!profiles.contains(&item.path))?;
-                    allowed_folder(item, self.roots, self.apps, false)?;
-                    remove_data(&item.path, s.folder.as_ref(), item.profile.is_some())?;
+                    allowed_data(item, self.roots, self.apps, app, false)?;
+                    remove_data(item, stats.as_ref())?;
                     if let Some(owner) = &item.profile {
                         profiles.remove(owner);
                     }
                     Ok(())
-                } else {
-                    registry::remove(
-                        &hive(item.place),
-                        item,
-                        app,
-                        s.registry.as_ref().ok_or_else(invalid)?,
-                    )
+                })(),
+                Saved::Registry(snapshot) => {
+                    registry::remove(&hive(item.place), item, app, &snapshot)
                 }
-            })();
+            };
             report.record(item, Stage::Remove, result)
         }
         progress(total, total, "");
@@ -602,15 +596,15 @@ impl Engine<'_> {
                 self.authority(&item)?;
                 let stored = current.folder.join("items").join(&e.stored_as);
                 ancestors(&stored)?;
-                if item.folder() {
+                if !item.registry() {
                     check(
                         !item
                             .profile
                             .as_ref()
                             .is_some_and(|p| failed_profiles.contains(p)),
                     )?;
-                    allowed_folder(&item, self.roots, self.apps, true)?;
-                    restore_folder(&item, &stored, &|s| e.matches(s))
+                    allowed_data(&item, self.roots, self.apps, &app, true)?;
+                    restore_data(&item, &stored, &|s| e.matches(s))
                 } else {
                     let data = e.registry_data(&stored)?;
                     let snap = if current.manifest.format_version == 1 {

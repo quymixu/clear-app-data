@@ -7,18 +7,6 @@ fn preview(paths: impl Iterator<Item = String>) -> String {
     }
     paths.join("\n")
 }
-// Resume only the view. The new process rescans and requires a fresh confirmation.
-pub(super) fn resume_args(id: &str, mode: Mode) -> String {
-    if id.contains(['"', '\0']) || id.ends_with('\\') {
-        return String::new();
-    }
-    let suffix = match mode {
-        Mode::Reset => "",
-        Mode::Cache => " --cache",
-        Mode::Deep => " --deep",
-    };
-    format!("--select \"{id}\"{suffix}")
-}
 fn process_list(shown: &[Running]) -> String {
     let mut groups = std::collections::BTreeMap::<&Path, Vec<String>>::new();
     for process in shown {
@@ -125,13 +113,13 @@ impl State {
         f: impl FnOnce(&Engine<'_>, &dyn Fn(usize, usize, &str)) -> io::Result<Report> + Send + 'static,
     ) {
         self.begin(kind);
-        let (roots, admin, mail) = (self.roots.clone(), self.admin, self.mail.clone());
+        let (roots, mail) = (self.roots.clone(), self.mail.clone());
         thread::spawn(move || {
             let apps = catalog::installed();
             let engine = Engine {
                 roots: &roots,
                 apps: &apps,
-                admin,
+                admin: scan::admin(),
             };
             let result = f(&engine, &|n, max, path| {
                 mail.post(Answer::Progress(n, max, path.to_owned()))
@@ -191,6 +179,18 @@ impl State {
                 "\nCó mục có thể dùng chung với ứng dụng hoặc người dùng khác.",
                 "\nSome items may be shared with other apps or users.",
             ))
+        }
+        if mode == Mode::Deep {
+            let review = items
+                .iter()
+                .filter(|i| needs_review(i, app.manual()))
+                .count();
+            if review > 0 {
+                prompt.push_str(&match l {
+                    Lang::Vi => format!("\nCó {review} mục cần kiểm tra, có thể chứa dữ liệu cá nhân."),
+                    Lang::En => format!("\nSelected items needing review: {review}. These may contain personal data."),
+                });
+            }
         }
         prompt.push_str(l.tr("\n\nTiếp tục xoá?", "\n\nContinue clearing?"));
         if self.window.popup(&title, &prompt, true) {
@@ -350,24 +350,12 @@ impl State {
                     self.error(&e)
                 }
             }
-            ADMIN if !self.admin => {
-                let args = if self.history {
-                    self.saved()
-                        .map(|b| format!("--backup \"{}\"", scan::leaf(&b.folder)))
-                } else {
-                    self.target.as_ref().map(|a| resume_args(&a.id, self.mode))
-                }
-                .unwrap_or_default();
-                match platform::elevate(self.window.hwnd, &args) {
-                    Ok(true) => self.quit(),
-                    Err(e) => self.error(&e),
-                    Ok(false) => (),
-                }
-            }
             SEARCH_BY_NAME => self.select(manual(&self.query)),
+            SCAN_ISSUES if !self.history => self.show_issues = !self.show_issues,
             RESET | CACHE | DEEP if !self.history => {
                 let mode = match id {
                     CACHE => Mode::Cache,
+                    DEEP if self.mode == Mode::Deep && self.cancel.is_some() => Mode::Reset,
                     DEEP => Mode::Deep,
                     _ => Mode::Reset,
                 };
@@ -376,7 +364,11 @@ impl State {
                     self.select(self.target.clone())
                 }
             }
-            ALL if !self.history => self.choice.toggle_all(self.admin),
+            ALL if !self.history => {
+                if let Some(app) = &self.target {
+                    self.choice.toggle_all(self.mode, app.manual())
+                }
+            }
             BACKUP if !self.history => self.save = !self.save,
             CLOSE if !self.history => self.close_processes(),
             PRIMARY if self.history => self.change_backup(false),
@@ -409,6 +401,10 @@ impl State {
             }
             _ if self.work.is_some() => return false,
             Event::Quit => self.quit(),
+            Event::CancelScan if self.show_issues && !self.history => self.show_issues = false,
+            Event::CancelScan if self.mode == Mode::Deep && self.cancel.is_some() => {
+                self.action(RESET)
+            }
             Event::Action(id) => {
                 if !frame().is_some_and(|f| f.v.button(id).is_some_and(|b| b.enabled)) {
                     return false;
@@ -441,18 +437,16 @@ impl State {
                     self.select(app)
                 }
             }
-            Event::Toggle(n) if !self.history => {
-                if let Some((item, checked)) = self.choice.rows.get_mut(n)
-                    && (!item.machine() || self.admin)
-                {
+            Event::Toggle(n) if !self.history && !self.show_issues => {
+                if let Some((_, checked)) = self.choice.rows.get_mut(n) {
                     *checked = !*checked
                 }
             }
-            Event::Open(n) if !self.history => {
+            Event::Open(n) if !self.history && !self.show_issues => {
                 if let Some((item, _)) = self.choice.rows.get(n)
-                    && item.folder()
+                    && let Some(dir) = item.directory()
                 {
-                    self.show_dir(&item.path)
+                    self.show_dir(dir)
                 }
             }
             Event::Drop(path) => {
@@ -464,9 +458,12 @@ impl State {
                     self.select(Some(app));
                 }
             }
-            Event::Tick | Event::Refresh => {
-                self.refresh(matches!(event, Event::Refresh));
-                return false;
+            Event::Tick | Event::Activated | Event::Refresh => {
+                let force = matches!(event, Event::Refresh)
+                    || matches!(event, Event::Activated)
+                        && (self.history || self.mode != Mode::Deep);
+                self.refresh(force);
+                return force && self.mode == Mode::Deep && self.cancel.is_some();
             }
             _ => return false,
         }

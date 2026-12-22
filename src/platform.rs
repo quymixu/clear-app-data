@@ -6,7 +6,6 @@ use clear_app_data::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
     ffi::OsString,
     fs, io,
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -187,12 +186,14 @@ impl Settings {
         result
     }
 }
-pub fn admin() -> bool {
-    // SAFETY: queries the current token without modifying it.
-    unsafe { IsUserAnAdmin() != 0 }
-}
 pub fn open(path: &Path) -> io::Result<()> {
-    ancestors(path)?;
+    // A loose settings file can sit directly in the root of a drive.
+    if !matches!(
+        path.as_os_str().as_encoded_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\']
+    ) {
+        ancestors(path)?;
+    }
     if !path.is_dir() {
         return Err(io::ErrorKind::NotFound.into());
     }
@@ -212,35 +213,6 @@ pub fn open(path: &Path) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(code as i32))
     } else {
         Ok(())
-    }
-}
-pub fn elevate(owner: HWND, arguments: &str) -> io::Result<bool> {
-    let exe: Vec<_> = env::current_exe()?
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect();
-    let verb = wide("runas");
-    let args = wide(arguments);
-    let mut request = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        hwnd: owner,
-        lpVerb: verb.as_ptr(),
-        lpFile: exe.as_ptr(),
-        lpParameters: args.as_ptr(),
-        nShow: SW_SHOWNORMAL,
-        ..Default::default()
-    };
-    // SAFETY: all strings and the owning window outlive this call on the UI STA.
-    if unsafe { ShellExecuteExW(&mut request) } != 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-        Ok(false)
-    } else {
-        Err(error)
     }
 }
 fn shortcut(file: &Path) -> windows::core::Result<PathBuf> {
@@ -370,7 +342,7 @@ impl Changes {
             .map(|(_, p)| (p, false))
             .chain(observed.iter().map(|p| (p, true)))
         {
-            if !paths.insert(p.clone()) || ancestors(p).is_err() || !p.is_dir() {
+            if !paths.insert(p) || ancestors(p).is_err() || !p.is_dir() {
                 continue;
             }
             let path: Vec<_> = p.as_os_str().encode_wide().chain([0]).collect();

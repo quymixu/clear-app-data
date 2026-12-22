@@ -1,4 +1,8 @@
-use crate::{catalog::App, names::*, registry};
+use crate::{
+    catalog::{App, product_info},
+    names::*,
+    registry,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -14,6 +18,14 @@ use windows_sys::{
     core::GUID,
 };
 
+mod access;
+mod drives;
+mod electron;
+mod evidence;
+pub use access::admin;
+pub(crate) use drives::drive_location;
+pub use drives::{DriveProgress, ScanIssue};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Mode {
     #[default]
@@ -22,7 +34,7 @@ pub enum Mode {
     Deep,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Place {
     #[serde(rename = "RoamingAppData")]
     Roaming,
@@ -39,6 +51,9 @@ pub enum Place {
     Cache,
     #[serde(rename = "Temporary")]
     Temp,
+    FoundFolder,
+    FoundFile,
+    Package,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,8 +82,21 @@ impl Item {
             self.reason.strength()
         }
     }
+    pub fn registry(&self) -> bool {
+        matches!(self.place, Place::UserRegistry | Place::MachineRegistry)
+    }
     pub fn folder(&self) -> bool {
-        !matches!(self.place, Place::UserRegistry | Place::MachineRegistry)
+        !self.registry() && self.place != Place::FoundFile
+    }
+    pub fn directory(&self) -> Option<&Path> {
+        if self.place == Place::FoundFile {
+            self.path.parent()
+        } else {
+            self.folder().then_some(&self.path)
+        }
+    }
+    pub fn discovery(&self) -> bool {
+        matches!(self.place, Place::FoundFolder | Place::FoundFile)
     }
     pub fn machine(&self) -> bool {
         matches!(self.place, Place::ProgramData | Place::MachineRegistry)
@@ -81,13 +109,15 @@ impl Item {
         }
         out
     }
-    pub fn target_eq(&self, other: &Self) -> bool {
-        self.place == other.place
-            && self.path == other.path
-            && self.value == other.value
-            && self.profile == other.profile
-            && self.reason == other.reason
-            && self.review == other.review
+    pub fn target(&self) -> (Place, &Path, Option<&str>, Option<&Path>, Reason, bool) {
+        (
+            self.place,
+            &self.path,
+            self.value.as_deref(),
+            self.profile.as_deref(),
+            self.reason,
+            self.review,
+        )
     }
 }
 
@@ -98,7 +128,10 @@ pub struct Roots {
     pub low: PathBuf,
     pub machine: PathBuf,
     pub home: PathBuf,
+    pub documents: Option<PathBuf>,
+    pub(crate) personal: Vec<PathBuf>,
     pub own: PathBuf,
+    pub drives: Option<Vec<PathBuf>>,
 }
 pub(crate) fn known(id: &GUID) -> io::Result<PathBuf> {
     let mut p = null_mut();
@@ -137,6 +170,19 @@ impl Roots {
             low: known(&FOLDERID_LocalAppDataLow)?,
             machine: known(&FOLDERID_ProgramData)?,
             home: known(&FOLDERID_Profile)?,
+            documents: known(&FOLDERID_Documents).ok(),
+            personal: [
+                FOLDERID_Desktop,
+                FOLDERID_Downloads,
+                FOLDERID_Pictures,
+                FOLDERID_Music,
+                FOLDERID_Videos,
+                FOLDERID_SavedGames,
+            ]
+            .iter()
+            .filter_map(|id| known(id).ok())
+            .collect(),
+            drives: None,
         })
     }
     pub fn bases(&self) -> [(Place, PathBuf); 9] {
@@ -156,6 +202,22 @@ impl Roots {
         self.local
             .join("Programs")
             .join(profile.file_name().unwrap_or_default())
+    }
+    pub(crate) fn package_stores(&self, app: &App) -> impl Iterator<Item = PathBuf> {
+        app.package_family().into_iter().flat_map(|family| {
+            let root = self.local.join("Packages").join(family);
+            ["LocalState", "RoamingState", "LocalCache", "TempState"].map(|name| root.join(name))
+        })
+    }
+    pub(crate) fn personal_folders(&self) -> impl Iterator<Item = &PathBuf> {
+        self.documents.iter().chain(&self.personal)
+    }
+    pub(crate) fn allows(&self, path: &Path) -> bool {
+        clean_local(path)
+            && !overlaps(path, &self.own)
+            && !overlaps(path, &self.local.join("Clear App Data"))
+            && !self.personal_folders().any(|dir| within(dir, path))
+            && !self.bases().iter().any(|(_, base)| within(base, path))
     }
 }
 pub fn link(m: &fs::Metadata) -> bool {
@@ -190,9 +252,10 @@ fn children(p: &Path) -> Vec<String> {
         .collect()
 }
 pub fn storage_points(profile: &Path, folder: &Path) -> bool {
-    if ancestors(profile).is_err() || ancestors(folder).is_err() {
-        return false;
-    }
+    ancestors(folder).is_ok() && configured_storage(profile).is_some_and(|p| same(&p, folder))
+}
+fn configured_storage(profile: &Path) -> Option<PathBuf> {
+    ancestors(profile).ok()?;
     for name in [
         "storage.json",
         "settings.json",
@@ -201,40 +264,37 @@ pub fn storage_points(profile: &Path, folder: &Path) -> bool {
     ] {
         let file = profile.join(name);
         if !fs::symlink_metadata(&file)
-            .is_ok_and(|m| m.is_file() && !link(&m) && (1..=262144).contains(&m.len()))
+            .is_ok_and(|m| m.is_file() && !drives::offline(&m) && (1..=262144).contains(&m.len()))
         {
             continue;
         }
-        let Ok(input) = fs::read(&file) else {
-            return false;
-        };
+        let input = fs::read(&file).ok()?;
         let input = input.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&input);
-        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(input) else {
-            return false;
-        };
+        let doc = serde_json::from_slice::<serde_json::Value>(input).ok()?;
         let serde_json::Value::Object(fields) = doc else {
             continue;
         };
         for (field, value) in fields {
             let Some(s) = value.as_str() else { continue };
             let key = field.to_ascii_lowercase().replace(['_', '-'], "");
-            if (name == "storage.json" && key == "directory")
-                || matches!(
-                    key.as_str(),
-                    "datadir"
-                        | "datadirectory"
-                        | "datapath"
-                        | "storagedir"
-                        | "storagedirectory"
-                        | "storagepath"
-                )
-            {
+            if (name == "storage.json" && key == "directory") || storage_field(&key) {
                 let path = PathBuf::from(clean(s));
-                return clean_local(&path) && same(&path, folder);
+                return clean_local(&path).then_some(path);
             }
         }
     }
-    false
+    None
+}
+pub(crate) fn storage_field(key: &str) -> bool {
+    matches!(
+        key,
+        "datadir"
+            | "datadirectory"
+            | "datapath"
+            | "storagedir"
+            | "storagedirectory"
+            | "storagepath"
+    )
 }
 pub fn binary(p: &Path) -> bool {
     let ext = p
@@ -289,6 +349,7 @@ fn cache_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "cache"
+            | "media_cache"
             | "code cache"
             | "gpucache"
             | "shadercache"
@@ -308,8 +369,20 @@ fn web_profile(name: &str) -> bool {
 fn web_data(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "user data" | "ebwebview" | "webcache"
+        "user data" | "user_data" | "ebwebview" | "webcache" | "cefcache"
     )
+}
+fn browser_data(dir: &Path) -> Option<&Path> {
+    let web = dir.parent()?;
+    let owner = web.parent()?;
+    (leaf(web).eq_ignore_ascii_case("web")
+        && leaf(dir).eq_ignore_ascii_case(leaf(owner))
+        && dir.join("Local State").is_file())
+    .then_some(owner)
+}
+fn browser_profile(path: &Path) -> bool {
+    web_profile(leaf(path))
+        || (path.parent().and_then(browser_data).is_some() && path.join("Preferences").is_file())
 }
 fn caches(owner: &Path) -> Vec<PathBuf> {
     fn visit(root: &Path, top: bool, out: &mut Vec<PathBuf>) {
@@ -317,7 +390,7 @@ fn caches(owner: &Path) -> Vec<PathBuf> {
             let p = root.join(&name);
             if cache_name(&name) {
                 out.push(p)
-            } else if web_profile(&name) {
+            } else if browser_profile(&p) {
                 out.extend(
                     children(&p)
                         .into_iter()
@@ -326,6 +399,11 @@ fn caches(owner: &Path) -> Vec<PathBuf> {
                 )
             } else if top && web_data(&name) {
                 visit(&p, false, out)
+            } else if top && name.eq_ignore_ascii_case("web") {
+                let dir = p.join(leaf(root));
+                if ancestors(&dir).is_ok() && browser_data(&dir).is_some() {
+                    visit(&dir, false, out);
+                }
             } else if top && name.eq_ignore_ascii_case("Profiles") {
                 for profile in children(&p) {
                     let sub = p.join(profile);
@@ -356,7 +434,7 @@ pub fn cache_owner(path: &Path) -> Option<&Path> {
     if !cache_name(leaf(path)) {
         return None;
     }
-    let owner = if web_profile(leaf(parent)) {
+    let owner = if browser_profile(parent) {
         parent.parent()?
     } else if leaf(parent).to_ascii_lowercase().starts_with("profile ") {
         // An unrecognized browser profile is not a publisher's app directory.
@@ -364,11 +442,26 @@ pub fn cache_owner(path: &Path) -> Option<&Path> {
     } else {
         parent
     };
-    if web_data(leaf(owner)) {
+    if let Some(root) = browser_data(owner) {
+        Some(root)
+    } else if web_data(leaf(owner)) {
         owner.parent()
     } else {
         Some(owner)
     }
+}
+// Packaged desktop apps can have private, redirected AppData profiles.
+fn redirected_profiles(store: &Path) -> impl Iterator<Item = PathBuf> {
+    ["Local", "LocalLow", "Roaming"]
+        .into_iter()
+        .filter(|_| leaf(store).eq_ignore_ascii_case("LocalCache"))
+        .map(|name| store.join(name))
+}
+pub(crate) fn package_cache(store: &Path, owner: &Path) -> bool {
+    same(store, owner)
+        || owner
+            .parent()
+            .is_some_and(|p| redirected_profiles(store).any(|base| same(&base, p)))
 }
 pub fn skip_base(name: &str) -> bool {
     matches!(
@@ -394,6 +487,32 @@ pub fn skip_base(name: &str) -> bool {
     )
 }
 
+// A configured subdirectory may belong to its own installation, never to another one.
+fn compatible(path: &Path, install: &Path, portable: bool) -> bool {
+    !within(install, path) && (portable || !within(path, install))
+}
+
+// Installations may use a shorter company name than the Registry entry.
+fn vendor_profile_name(app: &App, product: &str) -> Option<(String, String)> {
+    let install = app.storage_base()?;
+    let publisher = compact(leaf(install.parent()?));
+    let product = compact(product);
+    let exe = compact(app.exe.file_stem()?.to_str()?);
+    (publisher.len() >= 4
+        && !protected(&publisher)
+        && !generic(&publisher)
+        && normalize(&app.publisher)
+            .split_whitespace()
+            .any(|s| s == publisher)
+        && within(&app.exe, install)
+        && product == exe
+        && !generic(&product)
+        && !protected(&product)
+        && product.len() >= 5
+        && compact(&app.name).starts_with(&product))
+    .then_some((publisher, product))
+}
+
 pub struct Context<'a> {
     pub app: &'a App,
     pub apps: &'a [App],
@@ -403,7 +522,11 @@ pub struct Context<'a> {
     pub other: HashSet<String>,
     pub shared: bool,
     pub cancel: &'a AtomicBool,
-    programs: Vec<PathBuf>,
+    programs: Vec<(&'a Path, bool)>,
+    packages: Option<PathBuf>,
+    aliases: Vec<(String, Reason)>,
+    vendor_profile: Option<(String, String)>,
+    pub(crate) configured: std::cell::RefCell<Vec<PathBuf>>,
     observed: std::cell::RefCell<Vec<PathBuf>>,
 }
 impl<'a> Context<'a> {
@@ -415,19 +538,41 @@ impl<'a> Context<'a> {
         cancel: &'a AtomicBool,
     ) -> Self {
         let names = Names::new(app);
+        let mut vendor_profile = None;
+        let mut aliases = if clean_local(&app.exe)
+            && ancestors(&app.exe).is_ok()
+            && fs::symlink_metadata(&app.exe).is_ok_and(|m| m.is_file() && !drives::offline(&m))
+            && let Some((product, company)) = product_info(&app.exe)
+        {
+            if mode == Mode::Deep && company.eq_ignore_ascii_case(&app.publisher) {
+                vendor_profile = vendor_profile_name(app, &product);
+            }
+            names.data_names(app, &product)
+        } else {
+            Vec::new()
+        };
         let mut other = HashSet::new();
         let mut shared = names.publisher.is_empty();
         let mut programs = Vec::new();
         for a in apps.iter().chain([app]) {
-            programs.extend(a.folders().map(Path::to_path_buf));
+            programs.extend(a.folders().map(|dir| (dir, a.id == app.id)));
             if a.id == app.id {
                 continue;
             }
             let n = Names::new(a);
+            aliases.retain(|(_, reason)| {
+                *reason != Reason::Vendor
+                    || !n.publisher.iter().any(|p| names.publisher.contains(p))
+            });
             other.extend(n.primary().map(str::to_string));
-            shared |= n.publisher.first() == names.publisher.first()
-                && compact(&a.name) != compact(&app.name);
+            shared = shared
+                || n.publisher.first() == names.publisher.first()
+                    && compact(&a.name) != compact(&app.name);
         }
+        programs.sort_unstable();
+        programs.dedup();
+        aliases.retain(|(key, _)| !other.contains(key));
+        vendor_profile = vendor_profile.filter(|(_, product)| !other.contains(product));
         Self {
             app,
             apps,
@@ -438,6 +583,12 @@ impl<'a> Context<'a> {
             shared,
             cancel,
             programs,
+            packages: app
+                .package_family()
+                .and_then(|_| fs::canonicalize(roots.local.join("Packages")).ok()),
+            aliases,
+            vendor_profile,
+            configured: Default::default(),
             observed: Default::default(),
         }
     }
@@ -445,19 +596,86 @@ impl<'a> Context<'a> {
         self.cancel.load(Ordering::Relaxed)
     }
     pub fn safe_folder(&self, path: &Path) -> bool {
-        clean_local(path)
-            && !overlaps(path, &self.roots.own)
-            && !overlaps(path, &self.roots.local.join("Clear App Data"))
-            && !self.programs.iter().any(|s| overlaps(path, s))
-            && !self
-                .roots
-                .bases()
+        self.allowed_location(path, false) && ancestors(path).is_ok()
+    }
+    fn allowed_location(&self, path: &Path, portable: bool) -> bool {
+        self.roots.allows(path)
+            // A virtualized AppData path can refer to the same data as LocalCache.
+            && !self.packages.as_ref().is_some_and(|base| {
+                !within(path, &self.roots.local.join("Packages"))
+                    && fs::canonicalize(path).is_ok_and(|real| real.starts_with(base))
+            })
+            && self
+                .programs
                 .iter()
-                .any(|(_, base)| within(base, path))
-            && ancestors(path).is_ok()
+                .all(|(dir, own)| compatible(path, dir, portable && *own))
+    }
+    fn alias(&self, key: &str) -> Option<Reason> {
+        self.aliases.iter().find(|(k, _)| k == key).map(|(_, r)| *r)
+    }
+    // Some installers register only an icon. Accept an abbreviated edition
+    // under its publisher when the corresponding EXE confirms the company.
+    pub(crate) fn vendor_product(&self, child: &str) -> bool {
+        if self.mode != Mode::Deep || self.shared || !self.app.exe.as_os_str().is_empty() {
+            return false;
+        }
+        let Some(base) = self.app.storage_base() else {
+            return false;
+        };
+        let title = normalize(&self.app.name);
+        let Some((stem, edition)) = title.split_once(' ') else {
+            return false;
+        };
+        let name = normalize(child);
+        if stem.len() < 3
+            || generic(stem)
+            || protected(stem)
+            || edition.contains(' ')
+            || normalize(leaf(base)) != title
+            || self.other.contains(stem)
+            || !(name == stem
+                || name.split_once(' ').is_some_and(|(word, abbr)| {
+                    word == stem && abbr.len() >= 3 && edition.starts_with(abbr)
+                }))
+        {
+            return false;
+        }
+        let exe = base.join(format!("{stem}.exe"));
+        ancestors(&exe).is_ok()
+            && fs::symlink_metadata(&exe).is_ok_and(|m| m.is_file() && !drives::offline(&m))
+            && product_info(&exe)
+                .is_some_and(|(_, company)| company.eq_ignore_ascii_case(&self.app.publisher))
+    }
+    fn folder_match(&self, name: &str, family: bool) -> Option<Reason> {
+        if let Some((domain, pair)) = name.split_once('.')
+            && !domain.is_empty()
+            && domain.bytes().all(|b| b.is_ascii_alphabetic())
+            && let Some((publisher, product)) = pair.split_once('.')
+            && !product.contains('.')
+            && self.names.publisher.contains(&compact(publisher))
+            && self.names.primary().any(|id| id == compact(product))
+        {
+            return Some(Reason::Product);
+        }
+        if !self.aliases.is_empty()
+            && let Some(reason) = self.alias(&alphanumeric(name))
+        {
+            return Some(reason);
+        }
+        let reason = self.names.matches(name, family)?;
+        if matches!(reason, Reason::Family | Reason::Prefix | Reason::Contains) {
+            let key = compact(name);
+            if self.names.primary().any(|id| data_suffix(&key, id)) {
+                return Some(Reason::Prefix);
+            }
+            if !self.names.vendor(name) {
+                return None;
+            }
+        }
+        Some(reason)
     }
     fn collect(&self, place: Place, path: PathBuf, reason: Reason, items: &mut Vec<Item>) {
-        if !self.safe_folder(&path) || protected(&compact(leaf(&path))) {
+        if !self.safe_folder(&path) {
             return;
         }
         let reason = if self.other.contains(&compact(leaf(&path))) {
@@ -494,7 +712,7 @@ impl<'a> Context<'a> {
                             cache,
                             Reason::Config,
                             Some(path.clone()),
-                            false,
+                            true,
                         )
                     }
                 } else {
@@ -513,10 +731,10 @@ impl<'a> Context<'a> {
         }
         if self.mode == Mode::Cache && place != Place::Cache {
             for cache in caches(&path) {
-                self.add(items, Place::Cache, cache, reason, None, !linked)
+                self.add(items, Place::Cache, cache, reason, None, linked)
             }
         } else {
-            self.add(items, place, path, reason, None, !linked)
+            self.add(items, place, path, reason, None, linked)
         }
     }
     fn add(
@@ -526,16 +744,12 @@ impl<'a> Context<'a> {
         path: PathBuf,
         reason: Reason,
         profile: Option<PathBuf>,
-        can_auto: bool,
+        linked: bool,
     ) {
-        if self.stopped() {
-            return;
-        }
-        let size = measure(&path, false, self.cancel).ok();
-        if reason == Reason::Vendor && size == Some(0) {
-            return;
-        }
-        let review = !can_auto || self.app.manual() || self.mode == Mode::Deep || profile.is_some();
+        let review = linked
+            || self.app.manual()
+            || self.mode == Mode::Deep
+            || matches!(reason, Reason::Product | Reason::Vendor);
         let auto = !review
             && reason.strength() == 3
             && !matches!(place, Place::ProgramData | Place::Temp | Place::Profile)
@@ -546,16 +760,97 @@ impl<'a> Context<'a> {
             place,
             reason,
             profile,
-            size,
+            size: None,
             review,
             auto,
             value: None,
         })
     }
+    // Keep an embedded user profile separate from the binaries beside it,
+    // including after its cache has been cleared.
+    fn portable_profile(&self, items: &mut Vec<Item>) {
+        let Some(base) = self.app.storage_base() else {
+            return;
+        };
+        if !self.app.exe.parent().is_some_and(|dir| same(dir, base))
+            || !self
+                .names
+                .matches(leaf(base), false)
+                .is_some_and(Reason::exact)
+        {
+            return;
+        }
+        for name in children(base) {
+            if self.stopped() {
+                return;
+            }
+            let id = alphanumeric(&name);
+            if !id.ends_with("data") {
+                continue;
+            }
+            let container = base.join(&name);
+            let profiles = if id == "userdata" {
+                vec![container]
+            } else {
+                children(&container)
+                    .into_iter()
+                    .filter(|child| alphanumeric(child) == "userdata")
+                    .map(|child| container.join(child))
+                    .collect()
+            };
+            for dir in profiles {
+                if !self.allowed_location(&dir, true) {
+                    continue;
+                }
+                self.observed.borrow_mut().push(dir.clone());
+                if self.mode == Mode::Cache {
+                    for path in caches(&dir) {
+                        self.add(items, Place::FoundFolder, path, Reason::Install, None, true);
+                    }
+                } else {
+                    self.add(items, Place::FoundFolder, dir, Reason::Install, None, true);
+                }
+            }
+        }
+    }
     fn folders(&self, items: &mut Vec<Item>) {
+        for store in self.roots.package_stores(self.app) {
+            if self.stopped() {
+                return;
+            }
+            if self.safe_folder(&store)
+                && fs::read_dir(&store).is_ok_and(|mut entries| entries.next().is_some())
+            {
+                // LocalCache can contain persistent settings. Only named cache
+                // subfolders and the temporary store belong in cache mode.
+                self.observed.borrow_mut().push(store.clone());
+                if self.mode == Mode::Cache && leaf(&store) != "TempState" {
+                    let profiles = redirected_profiles(&store).flat_map(|base| {
+                        children(&base).into_iter().map(move |name| base.join(name))
+                    });
+                    for profile in std::iter::once(store.clone()).chain(profiles) {
+                        for cache in caches(&profile) {
+                            self.add(items, Place::Cache, cache, Reason::Package, None, false);
+                        }
+                    }
+                } else {
+                    self.add(items, Place::Package, store, Reason::Package, None, false);
+                }
+            }
+        }
+        if self.names.empty() {
+            return;
+        }
+        if let Some(path) = electron::profile(self) {
+            self.collect(Place::Roaming, path, Reason::AppProfile, items);
+        }
+        self.portable_profile(items);
         for (place, base) in self.roots.bases() {
             if self.stopped() {
                 return;
+            }
+            if self.app.package_family().is_some() && place == Place::ProgramData {
+                continue;
             }
             let special = matches!(place, Place::Profile | Place::Cache | Place::Temp);
             if self.mode == Mode::Cache
@@ -568,7 +863,7 @@ impl<'a> Context<'a> {
                     return;
                 }
                 let path = base.join(&name);
-                let direct = self.names.matches(&name, true);
+                let direct = self.folder_match(&name, true);
                 if special {
                     if let Some(r) = direct
                         && !matches!(r, Reason::Prefix | Reason::Contains)
@@ -581,15 +876,27 @@ impl<'a> Context<'a> {
                     continue;
                 }
                 let vendor = self.names.vendor(&name);
+                if let Some((publisher, product)) = &self.vendor_profile
+                    && !vendor
+                    && publisher == &compact(&name)
+                {
+                    for child in children(&path) {
+                        if compact(&child) == *product {
+                            self.collect(place, path.join(child), Reason::ByVendor, items);
+                        }
+                    }
+                }
                 if direct == Some(Reason::Exact) && !(vendor && self.shared) {
                     self.collect(place, path, Reason::Exact, items);
                     continue;
                 }
                 if vendor {
-                    let mut found = false;
-                    for child in children(&path) {
-                        if let Some(reason) = self.names.matches(&child, false) {
-                            found = true;
+                    let folders = children(&path);
+                    for child in &folders {
+                        if let Some(reason) = self
+                            .folder_match(child, false)
+                            .or_else(|| self.vendor_product(child).then_some(Reason::ByVendor))
+                        {
                             self.collect(
                                 place,
                                 path.join(child),
@@ -604,7 +911,7 @@ impl<'a> Context<'a> {
                     }
                     if direct.is_some()
                         && !self.shared
-                        && !found
+                        && folders.is_empty()
                         && !publisher_keys(&name).first().is_some_and(|p| protected(p))
                     {
                         self.collect(place, path, Reason::Vendor, items)
@@ -617,36 +924,101 @@ impl<'a> Context<'a> {
     }
 }
 pub fn scan(app: &App, apps: &[App], roots: &Roots, mode: Mode, cancel: &AtomicBool) -> Vec<Item> {
-    scan_observed(app, apps, roots, mode, cancel).0
+    scan_with_progress(app, apps, roots, mode, cancel, &|_| {}).0
 }
-pub fn scan_observed(
+pub fn scan_with_progress(
     app: &App,
     apps: &[App],
     roots: &Roots,
     mode: Mode,
     cancel: &AtomicBool,
+    progress: &dyn Fn(DriveProgress),
 ) -> (Vec<Item>, Vec<PathBuf>) {
     let ctx = Context::new(app, apps, roots, mode, cancel);
-    if ctx.names.empty() {
+    let items = scan_targets(&ctx, None, progress);
+    if ctx.stopped() {
         return (vec![], vec![]);
+    }
+    (items, ctx.observed.into_inner())
+}
+pub(crate) fn scan_targets(
+    ctx: &Context<'_>,
+    selected: Option<&[Item]>,
+    progress: &dyn Fn(DriveProgress),
+) -> Vec<Item> {
+    if ctx.stopped() || (ctx.names.empty() && ctx.app.package_family().is_none()) {
+        return vec![];
     }
     let mut found = Vec::new();
     ctx.folders(&mut found);
-    if mode != Mode::Cache && !ctx.stopped() {
-        registry::scan(&ctx, &mut found)
+    // Only publisher matches depend on size when rechecking the selection.
+    found.retain_mut(|item| {
+        let vendor = item.reason == Reason::Vendor;
+        if item.size.is_none() && (selected.is_none() || vendor) && !ctx.stopped() {
+            item.size = measure(&item.path, false, ctx.cancel).ok();
+        }
+        if ctx.mode == Mode::Deep {
+            if electron::verified_profile(ctx, item) {
+                item.reason = Reason::AppProfile;
+            } else if evidence::profile(ctx, item) {
+                item.reason = Reason::ProfileLog;
+            }
+        }
+        !vendor || item.size != Some(0)
+    });
+    if ctx.mode != Mode::Cache && !ctx.names.empty() && !ctx.stopped() {
+        registry::scan(ctx, &mut found)
     }
     let mut grouped = BTreeMap::new();
-    for i in found {
+    for mut i in found {
+        // A packaged app can share its display name with a separate desktop app.
+        if ctx.app.package_family().is_some()
+            && matches!(i.reason, Reason::Exact | Reason::ByVendor)
+        {
+            i.reason = Reason::ExternalName;
+            i.review = true;
+            i.auto = false;
+        }
         let key = (
             i.path.to_string_lossy().to_uppercase(),
             i.value.as_deref().unwrap_or("").to_uppercase(),
         );
-        let entry = grouped.entry(key).or_insert_with(|| i.clone());
-        if i.strength() > entry.strength() {
-            *entry = i
+        if grouped
+            .get(&key)
+            .is_none_or(|old: &Item| i.strength() > old.strength())
+        {
+            grouped.insert(key, i);
         }
     }
     let mut items: Vec<_> = grouped.into_values().collect();
     items.sort_by_key(|i| (i.place, std::cmp::Reverse(i.strength())));
-    (items, ctx.observed.into_inner())
+    if ctx.mode == Mode::Deep
+        && !ctx.stopped()
+        && selected.is_none_or(|rows| rows.iter().any(Item::discovery))
+    {
+        drives::discover(ctx, &mut items, selected, progress);
+    }
+    items
+}
+
+#[cfg(test)]
+mod vendor_tests {
+    use super::*;
+    #[test]
+    fn shortened_company_requires_product_and_install_directory() {
+        let mut app = App {
+            name: "Paper Studio 4 Trial".into(),
+            install: r"C:\Programs\Northstar\Paper Studio 4 Trial".into(),
+            exe: r"C:\Programs\Northstar\Paper Studio 4 Trial\bin\PaperStudio.exe".into(),
+            publisher: "Example Northstar Corporation".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            vendor_profile_name(&app, "Paper Studio"),
+            Some(("northstar".into(), "paperstudio".into()))
+        );
+        assert!(vendor_profile_name(&app, "Paper").is_none());
+        app.publisher = "Another Corporation".into();
+        assert!(vendor_profile_name(&app, "Paper Studio").is_none());
+    }
 }

@@ -46,6 +46,7 @@ impl Mail {
 }
 pub enum Answer {
     Catalog(Vec<App>),
+    DriveProgress(u64, scan::DriveProgress),
     Scan(u64, Vec<Item>, Vec<PathBuf>, bool),
     Running(u64, io::Result<Vec<Running>>),
     CheckClose(bool, io::Result<Vec<Running>>),
@@ -108,27 +109,48 @@ fn manual(term: &str) -> Option<App> {
     (key.encode_utf16().count() >= 3 && !protected(&key)).then(|| App::lookup(term))
 }
 fn size<'a>(items: impl Iterator<Item = &'a Item>) -> Option<u64> {
-    let mut folders = items.filter(|i| i.folder()).peekable();
+    let mut folders = items.filter(|i| i.directory().is_some()).peekable();
     folders.peek()?;
     folders.try_fold(0u64, |n, i| n.checked_add(i.size?))
+}
+fn tier(item: &Item, manual: bool) -> Tier {
+    match item.reason {
+        Reason::Workspace | Reason::SharedFolder => Tier::Workspace,
+        Reason::Config if manual => Tier::Workspace,
+        Reason::Config | Reason::Executable | Reason::ProfileLog | Reason::AppProfile => {
+            Tier::Confirmed
+        }
+        Reason::Install if item.registry() => Tier::Confirmed,
+        Reason::Install => Tier::Workspace,
+        _ if manual || item.discovery() || item.strength() < 3 => Tier::NameOnly,
+        _ => Tier::Confirmed,
+    }
+}
+fn needs_review(item: &Item, manual: bool) -> bool {
+    tier(item, manual) != Tier::Confirmed
+}
+fn in_select_all(item: &Item, mode: Mode, manual: bool) -> bool {
+    mode != Mode::Deep || tier(item, manual) != Tier::NameOnly
 }
 #[derive(Default)]
 struct Selection {
     rows: Vec<(Item, bool)>,
 }
 impl Selection {
-    fn replace(&mut self, items: Vec<Item>, keep: bool, admin: bool) {
+    fn replace(&mut self, items: Vec<Item>, keep: bool) {
+        let previous = keep.then(|| {
+            self.rows
+                .iter()
+                .filter(|(_, on)| *on)
+                .map(|(i, _)| i.target())
+                .collect::<HashSet<_>>()
+        });
         self.rows = items
             .into_iter()
             .map(|item| {
-                let selected = (!item.machine() || admin)
-                    && if keep {
-                        self.rows
-                            .iter()
-                            .any(|(old, on)| *on && old.target_eq(&item))
-                    } else {
-                        item.auto
-                    };
+                let selected = previous
+                    .as_ref()
+                    .map_or(item.auto, |set| set.contains(&item.target()));
                 (item, selected)
             })
             .collect();
@@ -136,16 +158,22 @@ impl Selection {
     fn count(&self) -> usize {
         self.rows.iter().filter(|(_, sel)| *sel).count()
     }
-    fn available(&self, admin: bool) -> usize {
-        self.rows
-            .iter()
-            .filter(|(i, _)| admin || !i.machine())
-            .count()
+    fn bulk_counts(&self, mode: Mode, manual: bool) -> (usize, usize) {
+        let (mut selected, mut total) = (0, 0);
+        for (item, on) in &self.rows {
+            if in_select_all(item, mode, manual) {
+                total += 1;
+                selected += usize::from(*on);
+            }
+        }
+        (selected, total)
     }
-    fn toggle_all(&mut self, admin: bool) {
-        let value = self.count() != self.available(admin);
-        for (i, on) in &mut self.rows {
-            *on = value && (admin || !i.machine())
+    fn toggle_all(&mut self, mode: Mode, manual: bool) {
+        let (selected, total) = self.bulk_counts(mode, manual);
+        for (item, on) in &mut self.rows {
+            if in_select_all(item, mode, manual) {
+                *on = selected < total;
+            }
         }
     }
 }
@@ -174,7 +202,6 @@ pub struct State {
     roots: Roots,
     settings: Settings,
     dark: bool,
-    admin: bool,
     catalog: Arc<Vec<App>>,
     loaded: bool,
     loading: bool,
@@ -186,6 +213,8 @@ pub struct State {
     save: bool,
     generation: u64,
     cancel: Option<Arc<AtomicBool>>,
+    drive_progress: Option<scan::DriveProgress>,
+    show_issues: bool,
     scanned: bool,
     changes: Changes,
     dirty: bool,
@@ -214,7 +243,6 @@ impl State {
             roots,
             dark: settings.theme.dark(),
             settings,
-            admin: platform::admin(),
             catalog: Arc::default(),
             loaded: false,
             loading: false,
@@ -226,6 +254,8 @@ impl State {
             save: true,
             generation: 0,
             cancel: None,
+            drive_progress: None,
+            show_issues: false,
             scanned: false,
             changes: Changes::new(),
             dirty: false,
@@ -265,11 +295,10 @@ impl State {
         }
         self.loaded = true;
         self.catalog = Arc::new(apps);
-        let prev = self.target.clone();
         self.filter();
-        let mut selected = prev.and_then(|a| {
+        let mut selected = self.target.as_ref().and_then(|a| {
             if a.manual() {
-                Some(a)
+                Some(a.clone())
             } else {
                 self.catalog.iter().find(|new| new.id == a.id).cloned()
             }
@@ -313,6 +342,10 @@ impl State {
             selected = self.single()
         }
         if !first && selected == self.target {
+            if self.mode == Mode::Deep {
+                self.check_processes(false);
+                return true;
+            }
             self.live.ready = false;
             self.dirty = true;
             if !self.history {
@@ -366,6 +399,8 @@ impl State {
     fn invalidate(&mut self) {
         self.generation += 1;
         self.cancel_scan();
+        self.drive_progress = None;
+        self.show_issues = false;
         self.live = Live::default();
         self.scanned = false;
         self.choice.rows.clear();
@@ -381,18 +416,21 @@ impl State {
         }
     }
     fn inspect(&mut self, keep: bool) {
-        if self.history || self.target.is_none() {
+        let Some(app) = &self.target else { return };
+        if self.history {
             return;
         }
         if self.cancel.is_some() {
-            self.dirty = true;
+            self.dirty = self.mode != Mode::Deep;
             return;
         }
         self.dirty = false;
+        self.drive_progress = None;
+        self.show_issues = false;
         let token = Arc::new(AtomicBool::new(false));
         self.cancel = Some(token.clone());
         let (app, apps, roots, mode, id, mail) = (
-            self.target.clone().unwrap(),
+            app.clone(),
             self.catalog.clone(),
             self.roots.clone(),
             self.mode,
@@ -400,7 +438,10 @@ impl State {
             self.mail.clone(),
         );
         thread::spawn(move || {
-            let (items, paths) = scan::scan_observed(&app, &apps, &roots, mode, &token);
+            let (items, paths) =
+                scan::scan_with_progress(&app, &apps, &roots, mode, &token, &|p| {
+                    mail.post(Answer::DriveProgress(id, p))
+                });
             if !token.load(Ordering::Relaxed) {
                 mail.post(Answer::Scan(id, items, paths, keep))
             }
@@ -461,12 +502,14 @@ impl State {
             self.generation += 1;
             self.live.checking = false;
             self.load_history();
+        } else if self.mode == Mode::Deep && self.scanned {
+            self.check_processes(false)
         } else {
             self.inspect(self.scanned)
         }
     }
     fn refresh(&mut self, active: bool) {
-        if self.work.is_some() || !self.loaded || !self.window.visible() {
+        if !self.loaded || !self.window.visible() {
             return;
         }
         let (catalog, folders) = self.changes.take();
@@ -513,12 +556,20 @@ impl State {
                 {
                     self.outcome = None;
                 }
-                self.choice.replace(items, keep, self.admin);
+                self.choice.replace(items, keep);
                 self.scanned = true;
-                self.changes.watch(&self.roots, &paths);
+                if self.mode != Mode::Deep {
+                    self.changes.watch(&self.roots, &paths);
+                }
                 if self.dirty && self.live.rows.is_empty() {
                     self.inspect(true)
                 }
+            }
+            Answer::DriveProgress(id, progress) => {
+                if id != self.generation || self.cancel.is_none() || self.history {
+                    return false;
+                }
+                self.drive_progress = Some(progress);
             }
             Answer::Running(id, result) => {
                 if id != self.generation || self.work.is_some() {
@@ -528,7 +579,7 @@ impl State {
                 if !self.live.update(result) {
                     return false;
                 }
-                if was_running && self.live.clear() && !self.history {
+                if was_running && self.live.clear() && !self.history && self.mode != Mode::Deep {
                     self.inspect(self.scanned)
                 }
             }

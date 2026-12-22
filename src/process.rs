@@ -13,7 +13,6 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     ptr::null_mut,
-    time::Instant,
 };
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesCommon,
@@ -312,7 +311,6 @@ pub fn close(
     shown: &[Running],
     force: bool,
 ) -> io::Result<()> {
-    let start = Instant::now();
     let me = std::process::id();
     let own = session(me).ok_or_else(io::Error::last_os_error)?;
     let mut failure = None;
@@ -325,10 +323,7 @@ pub fn close(
         {
             continue;
         }
-        let h = match Owned::open(
-            p.pid,
-            PROCESS_SYNCHRONIZE | if force { PROCESS_TERMINATE } else { 0 },
-        ) {
+        let h = match Owned::open(p.pid, if force { PROCESS_TERMINATE } else { 0 }) {
             Ok(h) => h,
             Err(e) => {
                 if e.raw_os_error() != Some(87) {
@@ -359,14 +354,6 @@ pub fn close(
         };
         if sent == 0 {
             failure = Some(io::Error::last_os_error());
-            continue;
-        }
-        let budget = 2000u128.saturating_sub(start.elapsed().as_millis()) as u32;
-        // SAFETY: a live process handle with SYNCHRONIZE, with a shared two-second bound.
-        if budget > 0 {
-            unsafe {
-                WaitForSingleObject(h.0, budget);
-            }
         }
     }
     failure.map_or(Ok(()), Err)

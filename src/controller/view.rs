@@ -1,5 +1,23 @@
 use super::*;
 
+fn read_error(l: Lang, error: &io::Error) -> String {
+    let reason = match error.kind() {
+        _ if matches!(error.raw_os_error(), Some(32 | 33)) => {
+            l.tr("Vị trí đang bị khoá", "Location locked")
+        }
+        io::ErrorKind::PermissionDenied => {
+            l.tr("Windows từ chối truy cập", "Access denied by Windows")
+        }
+        io::ErrorKind::NotFound => l.tr("Đường dẫn không còn tồn tại", "Path no longer exists"),
+        io::ErrorKind::ResourceBusy => l.tr("Vị trí đang được sử dụng", "Location in use"),
+        _ => return error.to_string(),
+    };
+    match error.raw_os_error() {
+        Some(code) => format!("{reason} · {} {code}", l.tr("Mã lỗi", "Error")),
+        None => reason.to_owned(),
+    }
+}
+
 fn place(l: Lang, p: Place) -> &'static str {
     match p {
         Place::Roaming => "Roaming",
@@ -11,10 +29,27 @@ fn place(l: Lang, p: Place) -> &'static str {
         Place::Profile => l.tr("Hồ sơ người dùng", "User profile"),
         Place::Cache => l.tr("Bộ đệm", "Cache"),
         Place::Temp => l.tr("Tệp tạm", "Temporary"),
+        Place::FoundFolder => l.tr("Thư mục", "Folder"),
+        Place::FoundFile => l.tr("Tệp", "File"),
+        Place::Package => "MSIX",
     }
 }
-fn why(l: Lang, i: &Item, admin: bool) -> String {
+fn why(l: Lang, i: &Item) -> String {
     let reason = match i.reason {
+        Reason::Package => l.tr("Đúng mã gói ứng dụng", "Matches the package identity"),
+        Reason::ExternalName => l.tr(
+            "Ngoài vùng dữ liệu của gói, chỉ trùng tên",
+            "Outside package storage, name match only",
+        ),
+        Reason::AppProfile => l.tr("Khớp hồ sơ ứng dụng", "Matches the app profile"),
+        Reason::Workspace => l.tr(
+            "Khớp cấu hình làm việc, có thể chứa tệp cá nhân",
+            "Matches workspace settings, may contain personal files",
+        ),
+        Reason::Exact if i.discovery() => l.tr(
+            "Chỉ khớp tên, có thể là dữ liệu cá nhân",
+            "Name only, may contain personal data",
+        ),
         Reason::Exact => l.tr("Trùng tên ứng dụng", "Exact app name"),
         Reason::Config => l.tr(
             "Theo cấu hình lưu trữ của ứng dụng",
@@ -29,6 +64,10 @@ fn why(l: Lang, i: &Item, admin: bool) -> String {
             "Same words in a different order",
         ),
         Reason::Exe => l.tr("Trùng tên tệp chạy", "Matches the executable name"),
+        Reason::Product => l.tr(
+            "Trùng tên sản phẩm, cần kiểm tra",
+            "Product name match, please check",
+        ),
         Reason::Prefix => l.tr(
             "Tên gần giống, cần kiểm tra",
             "Similar name, check before clearing",
@@ -36,6 +75,10 @@ fn why(l: Lang, i: &Item, admin: bool) -> String {
         Reason::Contains => l.tr(
             "Chứa tên ứng dụng, cần kiểm tra",
             "Contains the app name, please check",
+        ),
+        Reason::ByVendor if i.discovery() => l.tr(
+            "Khớp tên ứng dụng và nhà phát hành",
+            "Matches the app and publisher names",
         ),
         Reason::ByVendor => l.tr(
             "Trùng tên trong thư mục nhà phát hành",
@@ -45,7 +88,19 @@ fn why(l: Lang, i: &Item, admin: bool) -> String {
             "Khớp nhà phát hành, cần kiểm tra",
             "Publisher match, please check",
         ),
+        Reason::ProfileLog => l.tr(
+            "Nhật ký khớp thư mục cài đặt và hồ sơ",
+            "App log matches the installation and profile",
+        ),
+        Reason::SharedFolder => l.tr(
+            "Thư mục chia sẻ với ứng dụng, có thể chứa tệp cá nhân",
+            "Shared with the app, may contain personal files",
+        ),
         Reason::Executable => l.tr("Trỏ đến tệp chạy", "Points to the executable"),
+        Reason::Install if !i.registry() => l.tr(
+            "Theo thư mục cài đặt, cần kiểm tra",
+            "Based on the installation folder, please check",
+        ),
         Reason::Install => l.tr(
             "Trỏ đến thư mục cài đặt",
             "Points to the installation folder",
@@ -53,13 +108,8 @@ fn why(l: Lang, i: &Item, admin: bool) -> String {
     };
     let mut text = format!("{}   ·   {reason}", place(l, i.place));
     if i.machine() {
-        let note = if admin {
-            l.tr("Dùng chung cả máy", "Shared by all users")
-        } else {
-            l.tr("Cần quyền Admin", "Requires administrator")
-        };
         text.push_str("   ·   ");
-        text.push_str(note);
+        text.push_str(l.tr("Dùng chung cả máy", "Shared by all users"));
     }
     text
 }
@@ -73,6 +123,43 @@ fn app_row(a: &App) -> Row {
         icon: icon(a),
         ..Default::default()
     }
+}
+
+pub(super) fn result_rows(rows: &[(Item, bool)], mode: Mode, manual: bool, l: Lang) -> Vec<Row> {
+    let mut results: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(source, (i, on))| {
+            let open = i.directory().is_some();
+            let group = (mode == Mode::Deep).then(|| Group {
+                tier: tier(i, manual),
+                location: if i.registry() {
+                    Location::Registry
+                } else {
+                    // Filesystem results have already passed clean_local.
+                    Location::Drive(
+                        char::from(i.path.as_os_str().as_encoded_bytes()[0]).to_ascii_uppercase(),
+                    )
+                },
+            });
+            Row {
+                source,
+                group,
+                title: i.text(),
+                checked: *on,
+                sub: why(l, i),
+                size: if open { l.size(i.size) } else { String::new() },
+                warn: i.machine() || i.reason.strength() == 1,
+                open,
+                ..Default::default()
+            }
+        })
+        .collect();
+    if mode == Mode::Deep {
+        // Only the display order changes. Actions still use the original selection.
+        results.sort_by_key(|r| r.group);
+    }
+    results
 }
 
 impl State {
@@ -110,13 +197,11 @@ impl State {
         } else if !self.history && !self.live.rows.is_empty() {
             v.warn = true;
             let count = self.live.rows.len();
+            let verified = self.live.rows.iter().any(|p| p.verified);
             v.notice = if self.live.issue.is_some() {
-                l.tr(
-                    "Không đóng được. Kiểm tra quyền Admin.",
-                    "Could not close the app. Check administrator access.",
-                )
-                .into()
-            } else if self.live.rows.iter().any(|p| p.verified) {
+                l.tr("Không đóng được ứng dụng.", "Could not close the app.")
+                    .into()
+            } else if verified {
                 match l {
                     Lang::Vi => format!("Đóng {count} tiến trình đang chạy trước khi xoá."),
                     Lang::En => format!("Close running processes ({count}) before clearing."),
@@ -128,7 +213,7 @@ impl State {
                 )
                 .into()
             };
-            button = Some(if !self.live.rows.iter().any(|p| p.verified) {
+            button = Some(if !verified {
                 (DETAILS, l.tr("Chi tiết", "Details"))
             } else if self.live.force() {
                 (CLOSE, l.tr("Buộc dừng", "End task"))
@@ -155,21 +240,6 @@ impl State {
             } else if r.backup.is_some() {
                 button = Some((OPEN, l.tr("Mở bản sao lưu", "Open backup")))
             }
-        } else if !self.admin
-            && if self.history {
-                self.saved()
-                    .is_some_and(|b| b.manifest.entries.iter().any(|e| e.machine()))
-            } else {
-                self.choice.rows.iter().any(|(i, _)| i.machine())
-            }
-        {
-            v.warn = true;
-            v.notice = l
-                .tr(
-                    "Các mục dùng chung cần quyền Admin.",
-                    "Shared items require administrator access.",
-                )
-                .into();
         }
         if let Some((id, label)) = button {
             v.add(
@@ -237,29 +307,6 @@ impl State {
             Theme::Dark => l.tr("Tối", "Dark"),
         };
         v.add(THEME, area(w - 244, 12, 121, 34), theme, Kind::Weak, true);
-        let can_elevate = if self.history {
-            self.saved()
-                .is_some_and(|b| b.manifest.entries.iter().any(|e| e.machine()))
-        } else {
-            self.choice.rows.iter().any(|(i, _)| i.machine())
-                || self.live.issue.is_some()
-                || self.live.error.is_some()
-        };
-        let denied = self.outcome.as_ref().is_some_and(|o| {
-            o.report
-                .failed
-                .iter()
-                .any(|failure| matches!(failure.error.raw_os_error(), Some(5 | 740)))
-        });
-        if !self.admin && (can_elevate || denied) {
-            v.add(
-                ADMIN,
-                area(w - 379, 12, 125, 34),
-                l.tr("Quyền Admin", "Run as admin"),
-                Kind::Weak,
-                true,
-            );
-        }
         if self.history {
             self.backup_view(&mut v)
         } else {
@@ -305,10 +352,12 @@ impl State {
                 l.tr("Đang tải ứng dụng…", "Loading applications…")
             }
             .into();
-            v.help = l.tr(
-                "Tìm trong danh sách hoặc thả tệp .exe vào đây.\nĐể tìm dữ liệu sau khi gỡ cài đặt, nhập tên rồi nhấn Enter.",
-                "Search the list or drop an .exe file here.\nFor an uninstalled app, type its name and press Enter.",
-            ).into();
+            v.help = l
+                .tr(
+                    "Nếu đã gỡ ứng dụng, nhập tên rồi nhấn Enter.",
+                    "For an uninstalled app, type its name and press Enter.",
+                )
+                .into();
             return;
         };
         v.selected = self
@@ -318,7 +367,11 @@ impl State {
         v.title = a.name.clone();
         v.large_icon = icon(a);
         let install = a.install.to_string_lossy();
-        let mut detail = vec![a.publisher.as_str(), a.version.as_str(), install.as_ref()];
+        let mut detail = vec![
+            a.publisher.as_str(),
+            a.version.as_str(),
+            a.package_family().unwrap_or(install.as_ref()),
+        ];
         if a.manual() {
             detail = vec![
                 l.tr("Tìm dữ liệu theo tên", "Looking up data by name"),
@@ -331,10 +384,16 @@ impl State {
             .collect::<Vec<_>>()
             .join("   ·   ");
         let unit = width - 48;
+        let searching = self.mode == Mode::Deep && self.cancel.is_some();
+        let deep_label = if searching {
+            l.tr("Dừng quét", "Stop scan")
+        } else {
+            l.tr("Quét sâu", "Deep scan")
+        };
         for (i, (id, mode, label)) in [
             (RESET, Mode::Reset, l.tr("Dữ liệu ứng dụng", "App data")),
             (CACHE, Mode::Cache, l.tr("Bộ nhớ đệm", "Cache")),
-            (DEEP, Mode::Deep, l.tr("Quét sâu", "Deep scan")),
+            (DEEP, Mode::Deep, deep_label),
         ]
         .into_iter()
         .enumerate()
@@ -353,42 +412,73 @@ impl State {
                 true,
             );
         }
+        if self.show_issues
+            && let Some(p) = &self.drive_progress
+        {
+            v.results = area(x + 15, 249, width - 30, h - 359);
+            v.add(
+                SCAN_ISSUES,
+                area(x + 22, 210, 182, 31),
+                l.tr("← Trở lại kết quả", "← Back to results"),
+                Kind::Link,
+                true,
+            );
+            v.total = match l {
+                Lang::Vi => format!("{} mục không đọc được", p.issues.len()),
+                Lang::En => format!("{} unreadable items", p.issues.len()),
+            };
+            v.items = p
+                .issues
+                .iter()
+                .map(|issue| Row {
+                    title: issue.path.display().to_string(),
+                    sub: read_error(l, &issue.error),
+                    view_only: true,
+                    warn: true,
+                    ..Default::default()
+                })
+                .collect();
+            v.footer = l
+                .tr(
+                    "Tất cả các ổ đã quét · Esc để quay lại",
+                    "All scanned drives · Esc to return",
+                )
+                .into();
+            return;
+        }
         self.banner(v);
         let y = if v.notice.is_empty() { 249 } else { 301 };
         v.results = area(x + 15, y, width - 30, h - y - 110);
-        let available = self.choice.available(self.admin);
+        let rows = &self.choice.rows;
         let count = self.choice.count();
-        let all = available != 0 && available == count;
+        let (selected, eligible) = self.choice.bulk_counts(self.mode, a.manual());
+        let all = eligible > 0 && selected == eligible;
         v.add(
             ALL,
             area(x + 22, y - 39, 154, 31),
             l.tr("Chọn tất cả", "Select all"),
-            Kind::Check(all, !all && count != 0),
-            available != 0,
+            Kind::Check(all, !all && selected != 0),
+            eligible > 0,
         );
-        let rows = &self.choice.rows;
-        v.items = rows
-            .iter()
-            .map(|(i, on)| Row {
-                title: i.text(),
-                checked: *on,
-                disabled: i.machine() && !self.admin,
-                sub: why(l, i, self.admin),
-                size: if i.folder() {
-                    l.size(i.size)
-                } else {
-                    String::new()
-                },
-                warn: i.machine() || i.reason == Reason::Family || i.reason.strength() == 1,
-                open: i.folder(),
-                ..Default::default()
-            })
-            .collect();
-        if !self.scanned {
+        v.items = result_rows(rows, self.mode, a.manual(), l);
+        if searching {
+            v.empty = l
+                .tr("Đang quét các ổ đĩa…", "Scanning local drives…")
+                .into();
+            v.help = l.tr("Nhấn Esc để dừng.", "Press Esc to stop.").into();
+            if let Some(p) = &self.drive_progress {
+                v.total = format!(
+                    "{}  ·  {} {}",
+                    p.drive.display(),
+                    p.folders,
+                    l.tr("thư mục", "folders")
+                );
+            }
+        } else if !self.scanned {
             v.empty = l.tr("Đang tìm dữ liệu…", "Scanning for data…").into()
         } else {
             v.total = l.items(rows.len());
-            if rows.iter().any(|(i, _)| i.folder()) {
+            if rows.iter().any(|(i, _)| i.directory().is_some()) {
                 v.total.push_str("   ·   ");
                 v.total.push_str(&l.size(size(rows.iter().map(|(i, _)| i))));
             }
@@ -423,7 +513,20 @@ impl State {
             Kind::Check(self.save, false),
             true,
         );
-        v.footer = if count == 0 {
+        v.footer = if count == 0
+            && let Some(p) = &self.drive_progress
+        {
+            if searching {
+                String::new()
+            } else if p.issues.is_empty() {
+                match l {
+                    Lang::Vi => format!("{} thư mục · 0 lỗi đọc", p.folders),
+                    Lang::En => format!("{} folders · 0 read errors", p.folders),
+                }
+            } else {
+                format!("{} {}", p.folders, l.tr("thư mục", "folders"))
+            }
+        } else if count == 0 {
             l.tr("Chưa chọn mục nào", "Nothing selected").to_owned()
         } else {
             let bytes = size(rows.iter().filter(|(_, on)| *on).map(|(i, _)| i));
@@ -432,6 +535,26 @@ impl State {
                 Lang::En => format!("{count} selected   ·   {}", l.size(bytes)),
             }
         };
+        if !searching
+            && let Some(p) = &self.drive_progress
+            && !p.issues.is_empty()
+        {
+            let suffix = match (l, count == 0) {
+                (Lang::Vi, true) => "mục không đọc được",
+                (Lang::Vi, false) => "lỗi đọc",
+                (Lang::En, true) => "unreadable items",
+                (Lang::En, false) => "read errors",
+            };
+            let label = format!("{} · {} {suffix} ›", v.footer, p.issues.len());
+            v.footer.clear();
+            v.add(
+                SCAN_ISSUES,
+                area(x + 22, h - 64, width - 224, 31),
+                &label,
+                Kind::Link,
+                true,
+            );
+        }
         let label = if self.mode == Mode::Cache {
             l.tr("Xoá bộ nhớ đệm", "Clear cache")
         } else {
@@ -442,7 +565,7 @@ impl State {
             area(x + width - 194, h - 85, 172, 42),
             label,
             Kind::Delete,
-            self.scanned && self.loaded && self.live.clear() && count > 0,
+            self.scanned && !searching && self.loaded && self.live.clear() && count > 0,
         );
     }
 

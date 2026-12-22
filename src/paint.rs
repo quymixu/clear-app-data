@@ -20,7 +20,6 @@ pub const HOME: u32 = 10;
 pub const HISTORY: u32 = 11;
 pub const LANGUAGE: u32 = 12;
 pub const THEME: u32 = 13;
-pub const ADMIN: u32 = 14;
 pub const RESET: u32 = 15;
 pub const CACHE: u32 = 16;
 pub const DEEP: u32 = 17;
@@ -31,6 +30,7 @@ pub const CLOSE: u32 = 21;
 pub const OPEN: u32 = 22;
 pub const FORGET: u32 = 23;
 pub const BASEDIR: u32 = 24;
+pub const SCAN_ISSUES: u32 = 25;
 pub const SEARCH: u32 = 30;
 pub const APPS: u32 = 31;
 pub const ITEMS: u32 = 32;
@@ -41,7 +41,6 @@ pub const BUTTONS: &[u32] = &[
     HISTORY,
     LANGUAGE,
     THEME,
-    ADMIN,
     RESET,
     CACHE,
     DEEP,
@@ -52,6 +51,7 @@ pub const BUTTONS: &[u32] = &[
     OPEN,
     FORGET,
     BASEDIR,
+    SCAN_ISSUES,
     SEARCH_BY_NAME,
     DETAILS,
 ];
@@ -102,14 +102,32 @@ pub struct Button {
     pub kind: Kind,
     pub enabled: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Location {
+    Drive(char),
+    Registry,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tier {
+    Confirmed,
+    Workspace,
+    NameOnly,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Group {
+    pub tier: Tier,
+    pub location: Location,
+}
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Row {
+    pub source: usize,
+    pub group: Option<Group>,
     pub title: String,
     pub sub: String,
     pub size: String,
     pub icon: Option<PathBuf>,
     pub checked: bool,
-    pub disabled: bool,
+    pub view_only: bool,
     pub warn: bool,
     pub open: bool,
 }
@@ -138,6 +156,14 @@ pub struct View {
     pub working: Option<(usize, usize)>,
 }
 impl View {
+    pub fn header_height(&self, index: usize) -> i32 {
+        let group = self.items[index].group;
+        if group.is_some() && (index == 0 || group != self.items[index - 1].group) {
+            32
+        } else {
+            0
+        }
+    }
     pub fn active(&self) -> bool {
         !self.title.is_empty()
     }
@@ -162,6 +188,7 @@ struct Palette {
     warn: u32,
     warning: u32,
     red: u32,
+    red_bg: u32,
 }
 fn rgb(hex: u32) -> u32 {
     (hex & 0xff) << 16 | (hex & 0xff00) | (hex >> 16)
@@ -171,12 +198,12 @@ impl Palette {
         let ar = if dark {
             [
                 0x121821, 0x1c2430, 0xf0f5fc, 0xa7b6ca, 0x334155, 0x86baff, 0x233e62, 0x263241,
-                0x7a8ca4, 0xffce81, 0x463822, 0xff958b,
+                0x7a8ca4, 0xffce81, 0x463822, 0xff958b, 0x4b2a31,
             ]
         } else {
             [
                 0xf3f6fa, 0xffffff, 0x182539, 0x5c6b80, 0xdce3ed, 0x155fc6, 0xe8f2ff, 0xf0f4f9,
-                0x8997aa, 0x865305, 0xfff5df, 0xb02d37,
+                0x8997aa, 0x865305, 0xfff5df, 0xb02d37, 0xffe9e7,
             ]
         };
         let [
@@ -192,6 +219,7 @@ impl Palette {
             warn,
             warning,
             red,
+            red_bg,
         ] = ar.map(rgb);
         Self {
             bg,
@@ -206,6 +234,14 @@ impl Palette {
             warn,
             warning,
             red,
+            red_bg,
+        }
+    }
+    fn group(self, tier: Tier) -> (u32, u32) {
+        match tier {
+            Tier::Confirmed => (self.blue, self.soft),
+            Tier::Workspace => (self.warn, self.warning),
+            Tier::NameOnly => (self.red, self.red_bg),
         }
     }
 }
@@ -543,6 +579,31 @@ impl Canvas<'_> {
             )
         }
     }
+    fn group_header(&self, group: Group, l: Lang, w: i32, h: i32) {
+        let p = self.skin.pal;
+        let (ink, fill) = p.group(group.tier);
+        let title = match group.tier {
+            Tier::Confirmed => l.tr("Đã xác nhận", "Confirmed"),
+            Tier::Workspace => l.tr("Làm việc và chia sẻ", "Workspaces and shared folders"),
+            Tier::NameOnly => l.tr("Chỉ trùng tên", "Name matches only"),
+        };
+        self.rect(area(2, 2, w - 4, h - 3), 6, fill, fill);
+        let icon = area(12, 8, 17, 17);
+        self.rect(icon, 9, ink, ink);
+        match group.tier {
+            Tier::Confirmed => self.line(&[(16, 16), (19, 19), (25, 13)], 2, fill),
+            Tier::Workspace => self.text("i", icon, 2, fill, DT_CENTER),
+            Tier::NameOnly => self.text("!", icon, 2, fill, DT_CENTER),
+        }
+        self.text(title, area(39, 0, w - 142, h), 2, ink, DT_LEFT);
+        let (label, width) = match group.location {
+            Location::Drive(letter) => (format!("{letter}:"), 42),
+            Location::Registry => ("Registry".into(), 82),
+        };
+        let badge = area(w - width - 10, 6, width, h - 11);
+        self.rect(badge, 5, p.card, p.card);
+        self.text(&label, badge, 2, ink, DT_CENTER);
+    }
 }
 fn buffer(dc: HDC, r: RECT, skin: &Skin, render: impl FnOnce(&Canvas<'_>)) {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
@@ -786,23 +847,38 @@ impl Frame {
                 }
             } else if d.CtlID == ITEMS {
                 if let Some(row) = v.items.get(d.itemID as usize) {
+                    let y = v.header_height(d.itemID as usize);
+                    let tier = row.group.map_or(Tier::Confirmed, |group| group.tier);
+                    let (accent, fill) = p.group(tier);
+                    if let Some(group) = row.group {
+                        if y > 0 {
+                            c.group_header(group, v.lang, w, y);
+                        }
+                        c.fill(area(2, y, 3, h - y - 1), accent);
+                    }
                     if row.checked {
-                        c.rect(b.inset(2, 2), 7, p.soft, p.soft)
+                        let left = if row.group.is_some() { 7 } else { 2 };
+                        c.rect(area(left, y + 2, w - left - 2, h - y - 4), 7, fill, fill)
                     }
-                    if !v.backups {
-                        c.tick(12, (h - 17) / 2, row.checked, false, !row.disabled)
+                    if !v.backups && !row.view_only {
+                        c.tick(12, y + (h - y - 17) / 2, row.checked, false, true)
                     }
-                    let x = if v.backups { 12 } else { 42 };
-                    let color = if row.disabled { p.muted } else { p.ink };
+                    let x = if v.backups || row.view_only { 12 } else { 42 };
                     let pad = if row.size.is_empty() { 12 } else { 98 };
-                    let top = area(x, 7, w - x - pad, 37);
-                    c.path(&row.title, top, color);
-                    c.text(&row.size, area(w - 97, 10, 85, 23), 2, color, DT_RIGHT);
+                    let top = area(x, y + 7, w - x - pad, 37);
+                    c.path(&row.title, top, p.ink);
+                    c.text(&row.size, area(w - 97, y + 10, 85, 23), 2, p.ink, DT_RIGHT);
                     c.text(
                         &row.sub,
                         area(x, h - 29, w - x - if row.open { 94 } else { 10 }, 20),
                         0,
-                        if row.warn { p.warn } else { p.sub },
+                        if tier != Tier::Confirmed {
+                            accent
+                        } else if row.warn {
+                            p.warn
+                        } else {
+                            p.sub
+                        },
                         DT_LEFT,
                     );
                     if row.open {
@@ -844,6 +920,9 @@ impl Frame {
                     }
                     Kind::Link => {
                         ink = p.blue;
+                        if cmd.id == SCAN_ISSUES {
+                            font = 1;
+                        }
                     }
                     Kind::Accent | Kind::Delete => {
                         let fill = if disabled {
@@ -883,7 +962,7 @@ impl Frame {
                     box_text,
                     font,
                     ink,
-                    if matches!(cmd.kind, Kind::Check(..)) {
+                    if matches!(cmd.kind, Kind::Check(..)) || cmd.id == SCAN_ISSUES {
                         DT_LEFT
                     } else {
                         DT_CENTER
