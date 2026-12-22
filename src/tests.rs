@@ -8,6 +8,13 @@ use std::{
 };
 use winreg::enums::*;
 
+// TEMP can use an 8.3 alias, while Windows reports the long profile path.
+fn fixture_parent() -> PathBuf {
+    let dir = env::temp_dir().canonicalize().unwrap();
+    let path = dir.to_str().unwrap();
+    PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path))
+}
+
 struct Fixture {
     root: PathBuf,
     roots: Roots,
@@ -15,7 +22,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = sibling(&env::temp_dir().join("case"), "test").unwrap();
+        let root = sibling(&fixture_parent().join("case"), "test").unwrap();
         fs::create_dir(&root).unwrap();
         let first = root.join("First");
         let roots = Roots {
@@ -91,9 +98,10 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        assert_eq!(self.root.parent(), Some(env::temp_dir().as_path()));
+        let parent = fixture_parent();
+        assert_eq!(self.root.parent(), Some(parent.as_path()));
         assert!(leaf(&self.root).starts_with(".cad-test-"));
-        let _ = purge_reserved(&self.root, &env::temp_dir());
+        let _ = purge_reserved(&self.root, &parent);
     }
 }
 fn write(path: &Path, data: &[u8]) {
